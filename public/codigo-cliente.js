@@ -1,8 +1,8 @@
 /**
  * Código de cliente en el formulario: [UBICACIÓN][ORIGEN]-[TIPO]-[CORRELATIVO] (CCMI-G-0015).
- *  - Al crear: se usa la ubicación por defecto y se eligen origen y tipo; el correlativo lo pone el servidor al guardar. Si se escribe un código a
+ *  - Al crear: se eligen estado / ciudad del cliente, origen y tipo; el correlativo lo pone el servidor al guardar. Si se escribe un código a
  *    mano, se respeta.
- *  - Al editar: cambiar ubicación del cliente, origen o tipo rearma el código con el MISMO correlativo.
+ *  - Al editar: cambiar estado / ciudad del cliente, origen o tipo rearma el código con el MISMO correlativo.
  *  - El administrador puede cambiar el catálogo (agregar ubicaciones como MG Margarita o PO Puerto Ordaz).
  * Las claves internas sede/sedes se conservan por compatibilidad con los códigos existentes.
  * Envía al guardar `codeParts` (app.js lo pide con CodigoCliente.partes()).
@@ -32,11 +32,11 @@
     if ($('mCode') !== codigo || $('ccSede')) return; // el formulario ya se cerró o ya tiene los selectores
     const actuales = partesDe(existente?.code) || cat.defecto;
     const html = `<div class="fx-box" id="ccCaja" style="margin:8px 0 12px;grid-column:1/-1"><div class="fx-grid">
-        ${existente?`<div class="field"><label for="ccSede">Ubicación del cliente</label><select id="ccSede">${opciones(cat.sedes, actuales.sede)}</select></div>`:`<input id="ccSede" type="hidden" value="${esc(actuales.sede)}">`}
+        <div class="field"><label for="ccSede">Estado / ciudad del cliente</label><select id="ccSede">${opciones(cat.sedes, actuales.sede)}</select><small class="fx-muted">Define el prefijo del código: Caracas = CC, Barquisimeto = BQ. El destino se elige en cada shipping mark.</small></div>
         <div class="field"><label for="ccOrigen">Origen de la carga</label><select id="ccOrigen">${opciones(cat.origenes, actuales.origen)}</select></div>
         <div class="field"><label for="ccTipo">Tipo de mercancía</label><select id="ccTipo">${opciones(cat.tipos, actuales.tipo)}</select></div>
       </div><small class="fx-muted" id="ccVista"></small>
-      ${me()?.role === 'admin' ? ' <button type="button" class="btn btn-secondary btn-sm" id="ccCatalogo" style="margin-top:6px">Editar ubicaciones, orígenes y tipos…</button>' : ''}</div>`;
+      ${me()?.role === 'admin' ? ' <button type="button" class="btn btn-secondary btn-sm" id="ccCatalogo" style="margin-top:6px">Editar estados / ciudades, orígenes y tipos…</button>' : ''}</div>`;
     (codigo.closest('.field') || codigo).insertAdjacentHTML('afterend', html);
 
     const numeroActual = partesDe(existente?.code)?.numero;
@@ -45,7 +45,7 @@
       if (existente && numeroActual) {
         // Editar: mismo correlativo, nuevas letras.
         codigo.value = armar(p, numeroActual);
-        $('ccVista').textContent = 'Cambiar ubicación del cliente, origen de la carga o tipo actualiza el código; el correlativo se mantiene.';
+        $('ccVista').textContent = 'Cambiar estado / ciudad del cliente, origen de la carga o tipo actualiza el código; el correlativo se mantiene.';
       } else if (!existente) {
         $('ccVista').innerHTML = codigo.value.trim()
           ? 'Se usará el código escrito a mano.'
@@ -65,14 +65,14 @@
     const c = catalogo;
     const txt = (lista) => lista.map((x) => `${x.codigo} = ${x.nombre}`).join('\n');
     openModal('Catálogo del código de cliente', `
-      <p class="fx-muted" style="margin-top:0">Una opción por línea: <b>código = nombre</b>. Las ubicaciones del cliente y los orígenes de la carga llevan 2 letras; el tipo, 1 letra. Ej.: <code>MG = Margarita</code>.</p>
+      <p class="fx-muted" style="margin-top:0">Una opción por línea: <b>código = nombre</b>. Los estados / ciudades del cliente y los orígenes de la carga llevan 2 letras; el tipo, 1 letra. Ej.: <code>MG = Margarita</code>.</p>
       <div class="fx-grid">
-        <div class="field"><label for="ccatSedes">Ubicaciones del cliente</label><textarea id="ccatSedes" rows="7">${esc(txt(c.sedes))}</textarea></div>
+        <div class="field"><label for="ccatSedes">Estados / ciudades del cliente</label><textarea id="ccatSedes" rows="7">${esc(txt(c.sedes))}</textarea></div>
         <div class="field"><label for="ccatOrigenes">Orígenes de la carga</label><textarea id="ccatOrigenes" rows="7">${esc(txt(c.origenes))}</textarea></div>
         <div class="field"><label for="ccatTipos">Tipos</label><textarea id="ccatTipos" rows="7">${esc(txt(c.tipos))}</textarea></div>
       </div>
       <div class="fx-grid">
-        <div class="field"><label for="ccatDefSede">Ubicación del cliente por defecto</label><input id="ccatDefSede" maxlength="2" value="${esc(c.defecto.sede)}"></div>
+        <div class="field"><label for="ccatDefSede">Estado / ciudad del cliente por defecto</label><input id="ccatDefSede" maxlength="2" value="${esc(c.defecto.sede)}"></div>
         <div class="field"><label for="ccatDefOrigen">Origen de la carga por defecto</label><input id="ccatDefOrigen" maxlength="2" value="${esc(c.defecto.origen)}"></div>
         <div class="field"><label for="ccatDefTipo">Tipo por defecto</label><input id="ccatDefTipo" maxlength="1" value="${esc(c.defecto.tipo)}"></div>
       </div>
