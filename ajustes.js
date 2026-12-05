@@ -68,13 +68,13 @@ function registrar(app, { db, auth, logAction }) {
       if (req.user.rol !== 'admin') return res.status(403).json({ error: 'Solo el administrador cambia el catálogo de códigos' });
       const b = req.body || {};
       const datos = { sedes: listaCodigos(b.sedes, 2), origenes: listaCodigos(b.origenes, 2), tipos: listaCodigos(b.tipos, 1) };
-      if (!datos.sedes.length || !datos.origenes.length || !datos.tipos.length) return res.status(400).json({ error: 'Debe haber al menos una sede, un origen y un tipo' });
+      if (!datos.sedes.length || !datos.origenes.length || !datos.tipos.length) return res.status(400).json({ error: 'Debe haber al menos una ubicación del cliente, un origen de la carga y un tipo' });
       const elegir = (lista, v) => (lista.some((x) => x.codigo === String(v || '').toUpperCase()) ? String(v).toUpperCase() : lista[0].codigo);
       datos.defecto = { sede: elegir(datos.sedes, b.defecto?.sede), origen: elegir(datos.origenes, b.defecto?.origen), tipo: elegir(datos.tipos, b.defecto?.tipo) };
       const valor = JSON.stringify(datos);
       const upd = await db.query('UPDATE ajustes SET valor=$1, actualizado_en=CURRENT_TIMESTAMP WHERE clave=$2', [valor, CLAVE_AJUSTE]);
       if (!upd.rowCount) await db.query('INSERT INTO ajustes(clave,valor) VALUES($1,$2)', [CLAVE_AJUSTE, valor]);
-      await logAction(req.user.id, 'Catálogo del código de cliente actualizado', 'ajustes', 0, `${datos.sedes.length} sede(s), ${datos.origenes.length} origen(es), ${datos.tipos.length} tipo(s).`);
+      await logAction(req.user.id, 'Catálogo del código de cliente actualizado', 'ajustes', 0, `${datos.sedes.length} ubicación(es) del cliente, ${datos.origenes.length} origen(es), ${datos.tipos.length} tipo(s).`);
       res.json(datos);
     } catch (e) {
       console.error(e);
