@@ -1,0 +1,136 @@
+'use strict';
+const {test,before,after}=require('node:test');
+const assert=require('node:assert/strict');
+const {execFileSync}=require('node:child_process');
+const crypto=require('node:crypto');
+const {Pool}=require('pg');
+const express=require('express');
+const path=require('node:path');
+const fs=require('node:fs');
+const fcl=require('../fcl'),billing=require('../facturacion'),routes=require('../rutas');
+let pool,server,base,container;
+const intId=v=>{const n=Number(String(v||'').replace(/^[a-z]+/i,''));return Number.isInteger(n)&&n>0?n:null;};
+async function req(url,user=1,method='GET',body){const r=await fetch(base+'/api'+url,{method,headers:{'Content-Type':'application/json','x-test-user':String(user)},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
+async function ok(url,user=1,method='GET',body){const r=await req(url,user,method,body);assert(r.status>=200&&r.status<300,JSON.stringify(r));return r.data;}
+before(async()=>{
+ container='catay-fcl-test-'+process.pid;
+ execFileSync('docker',['run','--rm','-d','--name',container,'-e','POSTGRES_PASSWORD=fcl-test-local','-p','127.0.0.1::5432','postgres:16-alpine'],{stdio:'pipe'});
+ const port=Number(execFileSync('docker',['port',container,'5432/tcp'],{encoding:'utf8'}).trim().split(':').pop());
+ pool=new Pool({host:'127.0.0.1',port,user:'postgres',password:'fcl-test-local',database:'postgres'});
+ for(let i=0;i<40;i++){try{await pool.query('SELECT 1');break;}catch(e){if(i===39)throw e;await new Promise(r=>setTimeout(r,250));}}
+ await pool.query(`CREATE TABLE usuarios(id SERIAL PRIMARY KEY,nombre TEXT,email TEXT,rol TEXT,activo BOOLEAN DEFAULT TRUE,codigo_asesora TEXT);
+ CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id));
+ CREATE TABLE contenedores(id SERIAL PRIMARY KEY,numero TEXT,fecha_estimada DATE,fecha_llegada DATE);
+ CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ INSERT INTO usuarios(nombre,rol,codigo_asesora) VALUES('Admin','admin',NULL),('Asesora Uno','asesora','ASE-001'),('Asesora Dos','asesora','ASE-002'),('Operaciones','operaciones',NULL),('Almacén','almacen',NULL);
+ INSERT INTO clientes(nombre,apellido,codigo_cliente,telefono,asesora_id) VALUES('Cliente','Prueba','CCCN-G-0001','04140000000',2);
+ INSERT INTO contenedores(numero,fecha_estimada) VALUES('FCL-TEST','2027-01-10');`);
+ await billing.ensureSchema(pool);await fcl.ensureSchema(pool);await fcl.ensureSchema(pool);
+ await pool.query("INSERT INTO comision_reglas(tipo,valor) VALUES('porcentaje_total',10)");
+ const app=express();app.use(express.json());
+ const auth=async(req,res,next)=>{req.user=(await pool.query('SELECT * FROM usuarios WHERE id=$1',[Number(req.headers['x-test-user']||1)])).rows[0];if(!req.user)return res.status(401).json({error:'No autorizado'});if(!routes.accesoOperativo(req.user,req.method,req.originalUrl))return res.status(403).json({error:'No autorizado'});next();};
+ billing.registrar(app,{db:pool,auth,intId,logAction:async()=>{},JWT_SECRET:'test-local-not-a-production-key-1234'});fcl.registrar(app,{db:pool,auth});
+ app.get('/api/bootstrap',auth,async(req,res)=>res.json({users:(await pool.query('SELECT * FROM usuarios')).rows.map(u=>({id:'u'+u.id,name:u.nombre,role:u.rol,active:u.activo,advisorCode:u.codigo_asesora})),clients:[],containers:[],labels:[],reminders:[],history:[],complaints:[],teamNotes:[]}));
+ app.use(express.static(path.join(__dirname,'../public')));server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));base='http://127.0.0.1:'+server.address().port;
+});
+after(async()=>{if(server)await new Promise(r=>server.close(r));if(pool)await pool.end();if(container)execFileSync('docker',['rm','-f',container],{stdio:'pipe'});});
+const payload=tipo=>({clienteId:1,asesoraId:2,contenedorId:1,eta:'2027-01-10',destino:'Miranda · Los Teques',tipo,notas:'Operación de prueba'});
+const invoice=(version=1)=>({version,solicitud:crypto.randomUUID(),fecha:'2026-12-04',precioCarga:'2500',precioNacionalizacion:'1200'});
+let ops={},invoices={};
+test('alta FCL y permisos sin comisión anticipada',async()=>{
+ assert.equal((await req('/fcl',5)).status,403);assert.equal((await req('/fcl',2,'POST',payload('carga'))).status,403);
+ assert.equal((await req('/fcl',1,'POST',{...payload('carga'),tipo:'otro'})).status,400);
+ assert.equal((await req('/fcl',1,'POST',{...payload('carga'),eta:'2026-02-30'})).status,400);
+ assert.equal((await req('/fcl',1,'POST',{...payload('carga'),asesoraId:4})).status,400);
+ for(const type of Object.keys(fcl.TIPOS))ops[type]=await ok('/fcl',4,'POST',payload(type));
+ assert.equal((await pool.query('SELECT * FROM comisiones')).rows.length,0);
+ assert.equal((await ok('/fcl',3)).length,0);assert.equal((await req('/fcl/'+ops.carga.id,3)).status,403);
+ assert.equal((await req('/fcl/'+ops.carga.id+'/facturar',4,'POST',invoice())).status,403);
+});
+test('comisiones exactas 100/50/150 al facturar, precio independiente y asesor histórico',async()=>{
+ await pool.query('UPDATE clientes SET asesora_id=3 WHERE id=1');
+ for(const [type,op] of Object.entries(ops)){
+  const b=invoice();invoices[type]=await ok('/fcl/'+op.id+'/facturar',1,'POST',b);
+  assert.equal(invoices[type].commission,fcl.TARIFAS[type]);
+  const again=await ok('/fcl/'+op.id+'/facturar',1,'POST',b);assert.equal(again.id,invoices[type].id);assert(again.repeated);
+  assert.equal((await req('/fcl/'+op.id+'/facturar',1,'POST',{...b,fecha:'2026-12-05'})).status,409);
+  assert.equal((await req('/fcl/'+op.id+'/facturar',1,'POST',invoice())).status,409);
+  const c=(await pool.query('SELECT * FROM comisiones WHERE factura_id=$1',[invoices[type].id])).rows[0];assert.equal(Number(c.monto),fcl.TARIFAS[type]);assert.equal(c.asesora_id,2);
+  const detail=await ok('/facturas/'+invoices[type].id);assert.equal(detail.shipping,'FCL');assert.equal(detail.items.length,type==='ambos'?2:1);assert.equal(detail.total,type==='ambos'?3700:type==='carga'?2500:1200);
+ }
+ assert.equal((await pool.query('SELECT * FROM facturas')).rows.length,3);
+ const op=(await ok('/fcl/'+ops.carga.id)).operacion;
+ assert.equal((await req('/fcl/'+op.id,1,'PUT',{...payload('ambos'),version:op.version})).status,409);
+});
+test('facturación simultánea no duplica factura ni comisión',async()=>{
+ const op=await ok('/fcl',1,'POST',payload('ambos'));
+ const b=invoice(),rs=await Promise.all([req('/fcl/'+op.id+'/facturar',1,'POST',b),req('/fcl/'+op.id+'/facturar',1,'POST',b)]);
+ assert(rs.every(r=>r.status===200));assert.equal(rs[0].data.id,rs[1].data.id);
+ assert.equal((await pool.query('SELECT * FROM fcl_emisiones WHERE operacion_id=$1',[op.id])).rows.length,1);
+ const op2=await ok('/fcl',1,'POST',payload('carga'));
+ const two=await Promise.all([req('/fcl/'+op2.id+'/facturar',1,'POST',invoice()),req('/fcl/'+op2.id+'/facturar',1,'POST',invoice())]);assert.deepEqual(two.map(r=>r.status).sort(),[200,409]);
+});
+test('precios inválidos y fallo tardío revierten factura, líneas y comisión',async()=>{
+ const op=await ok('/fcl',1,'POST',payload('ambos'));
+ assert.equal((await req('/fcl/'+op.id+'/facturar',1,'POST',{...invoice(),precioCarga:'-1'})).status,400);
+ assert.equal((await req('/fcl/'+op.id+'/facturar',1,'POST',{...invoice(),precioCarga:'100.001'})).status,400);
+ const count=async()=>Number((await pool.query('SELECT COUNT(*) AS n FROM facturas')).rows[0].n);
+ const beforeCount=await count();
+ await pool.query(`ALTER TABLE fcl_emisiones ADD CONSTRAINT test_rollback CHECK (operacion_id <> ${op.id})`);
+ const original=console.error;console.error=()=>{};
+ try{assert.equal((await req('/fcl/'+op.id+'/facturar',1,'POST',invoice())).status,500);}finally{console.error=original;await pool.query('ALTER TABLE fcl_emisiones DROP CONSTRAINT test_rollback');}
+ assert.equal(await count(),beforeCount);
+ assert.equal((await pool.query('SELECT factura_id FROM fcl_emisiones WHERE operacion_id=$1',[op.id])).rows.length,0);
+ assert.equal((await ok('/fcl/'+op.id)).operacion.version,1);
+ const emitted=await ok('/fcl/'+op.id+'/facturar',1,'POST',{...invoice(),commission:99999});assert.equal(emitted.commission,150);
+});
+test('reportes desglosados, recálculo excluye FCL y conserva comisión general',async()=>{
+ const generic=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-04',items:[{description:'Servicio general',cbm:1,seaRate:200}]});
+ const before=(await pool.query("SELECT id,monto,regla FROM comisiones WHERE regla LIKE 'fcl_%' ORDER BY id")).rows;
+ await pool.query('UPDATE comision_reglas SET valor=20');
+ const recalculated=await ok('/comisiones/recalcular',1,'POST');assert.equal(recalculated.recalculated,1);
+ assert.deepEqual((await pool.query("SELECT id,monto,regla FROM comisiones WHERE regla LIKE 'fcl_%' ORDER BY id")).rows,before);
+ assert.equal(Number((await pool.query('SELECT monto FROM comisiones WHERE factura_id=$1',[generic.id])).rows[0].monto),40);
+ const report=await ok('/comisiones');assert(report.byType.some(t=>t.type==='fcl_carga'&&t.generated>0));assert(report.byType.some(t=>t.type==='fcl_nacionalizacion'&&t.generated>0));
+ assert.equal(report.byType.reduce((n,t)=>n+t.generated,0),report.totals.generated);
+ const combined=report.items.find(c=>c.invoiceId===invoices.ambos.id);assert.deepEqual(combined.components.map(p=>p.amount),[100,50]);
+ const own=await ok('/comisiones?asesora=u3',2);assert(own.items.every(c=>c.advisorId==='u2'));
+});
+test('anulación y reemisión conservan historial y comisiones pagadas',async()=>{
+ const c=(await pool.query('SELECT id FROM comisiones WHERE factura_id=$1',[invoices.carga.id])).rows[0];
+ await ok('/comisiones/pagar',1,'POST',{ids:[c.id],date:'2026-12-04'});
+ assert.equal((await req('/facturas/'+invoices.carga.id+'/anular',1,'POST')).status,409);
+ await ok('/facturas/'+invoices.nacionalizacion.id+'/anular',1,'POST');
+ assert.equal((await pool.query('SELECT estado FROM comisiones WHERE factura_id=$1',[invoices.nacionalizacion.id])).rows[0].estado,'anulada');
+ assert.equal((await ok('/comisiones/pagar',1,'POST',{ids:[(await pool.query('SELECT id FROM comisiones WHERE factura_id=$1',[invoices.nacionalizacion.id])).rows[0].id]})).paid,0);
+ const d=await ok('/fcl/'+ops.nacionalizacion.id);assert.equal(d.operacion.factura_id,null);
+ const newInvoice=await ok('/fcl/'+ops.nacionalizacion.id+'/facturar',1,'POST',invoice(d.operacion.version));assert.notEqual(newInvoice.id,invoices.nacionalizacion.id);
+ assert.equal((await ok('/fcl/'+ops.nacionalizacion.id)).facturas.length,2);
+ const pdf=await fetch(base+'/api/comisiones/recibo?asesora=u2&desde=2026-12-01&hasta=2026-12-31');assert.equal(pdf.status,200);assert((await pdf.text()).startsWith('%PDF'));
+});
+test('carrera entre anulación y pago nunca paga comisión de factura anulada',async()=>{
+ const op=await ok('/fcl',1,'POST',payload('carga')),f=await ok('/fcl/'+op.id+'/facturar',1,'POST',invoice());
+ const c=(await pool.query('SELECT id FROM comisiones WHERE factura_id=$1',[f.id])).rows[0];
+ await Promise.all([req('/facturas/'+f.id+'/anular',1,'POST'),req('/comisiones/pagar',1,'POST',{ids:[c.id]})]);
+ const row=(await pool.query('SELECT f.estado AS factura,c.estado AS comision FROM facturas f JOIN comisiones c ON c.factura_id=f.id WHERE f.id=$1',[f.id])).rows[0];
+ assert(row.factura==='anulada'?row.comision==='anulada':row.comision==='pagada');
+});
+test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
+ const {chromium}=require('playwright'),browser=await chromium.launch({channel:process.env.TEST_BROWSER_CHANNEL||'msedge',headless:true});
+ try{const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.route('**/api/**',route=>{const u=new URL(route.request().url());if(['/api/fcl','/api/comisiones','/api/facturas','/api/bootstrap'].some(p=>u.pathname.startsWith(p)))return route.continue();return route.fulfill({json:[]});});
+  await page.goto(base);await page.evaluate(async()=>{session={userId:'u1',token:'test'};await loadRemote();mount();currentView='fcl';renderView();});await page.waitForSelector('#fclRoot');
+  await page.locator('#fclNew').click();await page.locator('#fcClient').selectOption('1');await page.locator('#fcAdvisor').selectOption('2');await page.locator('#fcContainer').selectOption('1');await page.locator('#fcDestination').fill('Caracas · Oficina');await page.locator('#fcType').selectOption('ambos');
+  assert((await page.locator('#fcFee').innerText()).includes('$150.00'));await page.locator('#fclSave').click();await page.waitForSelector('#modal.show',{state:'hidden'});
+  await page.waitForFunction(()=>document.querySelector('#fclRoot tbody tr')?.textContent.includes('Caracas · Oficina'));
+  await page.locator('[data-fcl-view]').first().click();await page.locator('#fcBill').click();await page.locator('#fcCargoPrice').fill('3000');await page.locator('#fcNatPrice').fill('500');await page.locator('#fclSave').click();await page.waitForSelector('#modal.show',{state:'hidden'});
+  await page.waitForFunction(()=>document.querySelector('#fclRoot tbody tr .rt-pill')?.textContent==='Facturada');
+  const dir=path.join(__dirname,'../scratch/fcl');fs.mkdirSync(dir,{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(dir,'panel-escritorio.png'),fullPage:true});
+  await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:path.join(dir,'panel-movil.png'),fullPage:true});
+  await page.evaluate(()=>{currentView='commissions';renderView();});await page.waitForSelector('#comExport');assert((await page.locator('#page').innerText()).includes('FCL · nacionalización'));
+  const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#comExport').click()]);
+  const csv=fs.readFileSync(await download.path(),'utf8');assert(csv.includes('FCL · carga'));assert(csv.includes('FCL · nacionalización'));
+  await page.setExtraHTTPHeaders({'x-test-user':'4'});await page.evaluate(async()=>{session={userId:'u4',token:'test'};await loadRemote();mount();currentView='fcl';renderView();});await page.waitForSelector('#fclRoot');await page.locator('[data-fcl-view]').first().click();assert.equal(await page.locator('#fcBill').count(),0);
+  assert.deepEqual(errors,[]);
+ }finally{await browser.close();}
+});

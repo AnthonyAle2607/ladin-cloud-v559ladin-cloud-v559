@@ -1,0 +1,6 @@
+#fclRoot .rt-metric strong { font-size: clamp(18px, 2.5vw, 30px); overflow-wrap: anywhere; }
+#fclRoot .rt-table { min-width: 780px; }
+@media (max-width:600px) {
+ #fclRoot .rt-metric span { font-size:12px; }
+ #fclRoot .rt-table { font-size:12px; }
+}

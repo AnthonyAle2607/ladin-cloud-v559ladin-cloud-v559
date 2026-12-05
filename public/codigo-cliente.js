@@ -31,7 +31,7 @@
     if ($('mCode') !== codigo || $('ccSede')) return; // el formulario ya se cerró o ya tiene los selectores
     const actuales = partesDe(existente?.code) || cat.defecto;
     const html = `<div class="fx-box" id="ccCaja" style="margin:8px 0 12px;grid-column:1/-1"><div class="fx-grid">
-        <div class="field"><label for="ccSede">Sede (dónde se registró)</label><select id="ccSede">${opciones(cat.sedes, actuales.sede)}</select></div>
+        ${existente?`<div class="field"><label for="ccSede">Sede de registro</label><select id="ccSede">${opciones(cat.sedes, actuales.sede)}</select></div>`:`<input id="ccSede" type="hidden" value="${esc(actuales.sede)}">`}
         <div class="field"><label for="ccOrigen">Origen de la carga</label><select id="ccOrigen">${opciones(cat.origenes, actuales.origen)}</select></div>
         <div class="field"><label for="ccTipo">Tipo de mercancía</label><select id="ccTipo">${opciones(cat.tipos, actuales.tipo)}</select></div>
       </div><small class="fx-muted" id="ccVista"></small>

@@ -95,7 +95,7 @@
       const cuerpo = document.querySelector('#modal .modal-body');
       if (!cuerpo) return;
       if (existing?.id) seccion(cuerpo, entidad, existing);
-      else cuerpo.insertAdjacentHTML('beforeend', `<div class="fx-box" style="margin-top:14px"><h3>Documentos</h3><span class="fx-muted">Guarda ${entidad === 'cliente' ? 'el cliente' : 'la etiqueta'} y ábrelo de nuevo para adjuntar ${entidad === 'cliente' ? 'su cédula, RIF y demás documentos' : 'el packing list y las fotos'}.</span></div>`);
+      else cuerpo.insertAdjacentHTML('beforeend', `<div class="fx-box" style="margin-top:14px"><h3>Documentos</h3><span class="fx-muted">Guarda ${entidad === 'cliente' ? 'el cliente' : 'la shipping mark'} y ábrelo de nuevo para adjuntar ${entidad === 'cliente' ? 'su cédula, RIF y demás documentos' : 'el packing list y las fotos'}.</span></div>`);
     };
   }
 

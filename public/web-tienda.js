@@ -65,7 +65,7 @@
     if (!cuerpo) return;
     const w = existing.web || { publish: false, closing: '', capacityCbm: 68, route: '' };
     cuerpo.insertAdjacentHTML('beforeend', `<div class="fx-box" style="margin-top:14px"><h3>Publicar en la web</h3>
-      <p class="fx-muted" style="margin:0 0 8px">Sale en el tablero de zarpes de la web con su fecha de cierre, llegada estimada y ocupación (calculada con el CBM de sus etiquetas). Los productos de la tienda que viajan en él muestran su llegada.</p>
+      <p class="fx-muted" style="margin:0 0 8px">Sale en el tablero de zarpes de la web con su fecha de cierre, llegada estimada y ocupación (calculada con el CBM de sus shipping marks). Los productos de la tienda que viajan en él muestran su llegada.</p>
       <label class="wt-check"><input type="checkbox" id="wtPublicar" ${w.publish ? 'checked' : ''}> Mostrar en la web</label>
       <div class="fx-grid">${field('wtCierre', 'Cierre de carga en Yiwu', w.closing || '', 'date')}${field('wtCapacidad', 'Capacidad (m³)', String(w.capacityCbm ?? 68), 'number', 'min="1" max="100" step="0.1"')}${field('wtRuta', 'Ruta', w.route || '', 'text', 'maxlength="120" placeholder="Yiwu → Puerto Cabello"')}</div>
       <div class="row" style="margin-top:8px"><button class="btn btn-secondary btn-sm" id="wtGuardarWeb" type="button">Guardar publicación</button></div></div>`);

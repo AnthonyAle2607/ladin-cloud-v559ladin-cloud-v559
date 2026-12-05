@@ -18,7 +18,7 @@ function registrar(app, { db, auth, intId, logAction, userOut, getBootstrap }) {
     const activo = b.active === undefined ? (existente ? !!existente.activo : true) : b.active === true || b.active === 'true';
     if (!nombre || nombre.length > 150) return { error: 'El nombre es obligatorio (máximo 150 caracteres)' };
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || email.length > 150) return { error: 'El correo no es válido' };
-    if (!['asesora', 'admin'].includes(rol)) return { error: 'Rol no válido' };
+    if (!['asesora', 'admin', 'operaciones', 'almacen'].includes(rol)) return { error: 'Rol no válido' };
     const clave = String(b.password ?? '');
     if (!existente && clave.length < MIN_CLAVE) return { error: `La contraseña debe tener al menos ${MIN_CLAVE} caracteres` };
     if (existente && clave && clave.length < MIN_CLAVE) return { error: `La contraseña debe tener al menos ${MIN_CLAVE} caracteres` };

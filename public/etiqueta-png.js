@@ -37,7 +37,7 @@
       cajas: cajas == null ? '' : String(cajas),
       mercancia: l.cargoType || '',
       // Área: el estado de destino de la etiqueta; si no tiene, el estado del cliente.
-      estado: l.destinationState || cliente.state || '',
+      estado: l.destinationState || '',
     };
   }
 
@@ -85,7 +85,7 @@
     filas.push({ k: '地址\nDirección', v: f.direccion || '—', h: 200, tam: 40, lineas: 4 });
     filas.push({ k: '客服编号\nCód. asesor', v: v.asesor || '—', h: 150, tam: 84 });
     filas.push({ k: '客户编号\nCód. cliente', v: v.cliente || '—', h: 150, tam: 84 });
-    filas.push({ k: '单据编号\nN.º etiqueta', v: v.numero || '—', h: 170, tam: 110 });
+    filas.push({ k: '单据编号\nN.º shipping mark', v: v.numero || '—', h: 170, tam: 110 });
     filas.push({ k: '箱数\nCajas', v: v.cajas ? `${v.cajas} 箱` : '—', h: 150, tam: 84 });
     filas.push({ k: '名称\nMercancía', v: v.mercancia || '—', h: 170, tam: 60, lineas: 2 });
     filas.push({ k: '区域\nÁrea', v: v.area || '—', h: 150, tam: 72 });
@@ -125,18 +125,18 @@
     }
   }
 
-  const nombreArchivo = (v) => `etiqueta-${String(v.numero || 'sin-numero').replace(/[^\w.-]+/g, '_')}${v.cliente ? `-${String(v.cliente).replace(/[^\w.-]+/g, '_')}` : ''}.png`;
+  const nombreArchivo = (v) => `shipping mark-${String(v.numero || 'sin-numero').replace(/[^\w.-]+/g, '_')}${v.cliente ? `-${String(v.cliente).replace(/[^\w.-]+/g, '_')}` : ''}.png`;
   const aBlob = (canvas) => new Promise((ok, mal) => canvas.toBlob((b) => (b ? ok(b) : mal(new Error('No se pudo generar la imagen'))), 'image/png'));
 
   async function abrir(l) {
-    if (!l || l.parentLabelId) return toast('La etiqueta PNG se genera solo desde la etiqueta principal');
+    if (!l || l.parentLabelId) return toast('La shipping mark PNG se genera solo desde la shipping mark principal');
     let f, areas;
     try { [f, areas] = await Promise.all([datosFijos(), window.areasEtiqueta()]); } catch (e) { return toast(e.message || 'No se pudieron leer los datos del almacén'); }
     const v = datosEtiqueta(l);
     const textoArea = (estado) => { const a = areas.find((x) => x.estado === estado); return a ? `${a.numero} · ${a.estado}` : ''; };
     const falta = [!v.asesor && 'código del asesor', !v.cliente && 'código del cliente', !textoArea(v.estado) && 'estado de destino (área)'].filter(Boolean);
-    openModal(`Etiqueta PNG · ${esc(v.numero)}`, `
-      <p class="fx-muted" style="margin-top:0">Imagen para mandarle al cliente: su proveedor la imprime y la pega en cada caja.${falta.length ? ` <b>Falta el ${falta.join(' y el ')}</b>: complétalo en el usuario o el cliente.` : ''}</p>
+    openModal(`Shipping mark PNG · ${esc(v.numero)}`, `
+      <p class="fx-muted" style="margin-top:0">Imagen para mandarle al cliente: su proveedor la imprime y la pega en cada caja.${falta.length ? ` <b>Falta el ${falta.join(' y el ')}</b>: complétalo en el asesor, cliente o destino del shipping mark, según corresponda.` : ''}</p>
       <div class="fx-grid">
         <div class="field"><label for="epCajas">箱数 · Cajas</label><input id="epCajas" type="number" min="0" step="1" value="${esc(v.cajas)}"></div>
         <div class="field"><label for="epMerc">名称 · Mercancía</label><input id="epMerc" maxlength="80" value="${esc(v.mercancia)}" placeholder="Ej.: 衣服 / Ropa"></div>
@@ -162,7 +162,7 @@
       try {
         const archivo = new File([await aBlob($('epLienzo'))], nombreArchivo(v), { type: 'image/png' });
         if (!navigator.canShare({ files: [archivo] })) return toast('Este navegador no permite compartir imágenes; usa «Descargar PNG».');
-        await navigator.share({ files: [archivo], title: `Etiqueta ${v.numero}` });
+        await navigator.share({ files: [archivo], title: `Shipping mark ${v.numero}` });
       } catch (e) { if (e.name !== 'AbortError') toast(e.message); }
     });
     $('epFijos')?.addEventListener('click', () => editarFijos(l));
@@ -190,8 +190,8 @@
   function editarFijos(l) {
     const f = fijos || {};
     const resp = (f.responsables || []).map((r) => `${r.nombre} ${r.telefono}`.trim()).join('\n');
-    openModal('Datos fijos de la etiqueta del almacén', `
-      <p class="fx-muted" style="margin-top:0">Salen en todas las etiquetas PNG.</p>
+    openModal('Datos fijos de la shipping mark del almacén', `
+      <p class="fx-muted" style="margin-top:0">Salen en todas las shipping marks PNG.</p>
       <div class="field"><label for="efResp">收货人 · Responsables (uno por línea: nombre y teléfono)</label><textarea id="efResp" rows="4">${esc(resp)}</textarea></div>
       <div class="field"><label for="efDir">地址 · Dirección del almacén</label><textarea id="efDir" rows="2" maxlength="300">${esc(f.direccion || '')}</textarea></div>
       <div class="fx-grid">
@@ -217,7 +217,7 @@
     const pie = document.querySelector('#modal .modal-foot');
     // Solo etiquetas principales: las subetiquetas no llevan su propia etiqueta PNG.
     if (!pie || !l || l.parentLabelId || $('epAbrir')) return;
-    pie.insertAdjacentHTML('afterbegin', '<button class="btn btn-secondary" id="epAbrir" type="button">Etiqueta PNG</button>');
+    pie.insertAdjacentHTML('afterbegin', '<button class="btn btn-secondary" id="epAbrir" type="button">Shipping mark PNG</button>');
     $('epAbrir').onclick = () => abrir(l);
   }
 

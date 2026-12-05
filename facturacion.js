@@ -13,6 +13,7 @@
 const PDFDocument = require('pdfkit');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
+const fcl = require('./fcl');
 
 const TARIFA_MARITIMA = 660; // USD por CBM, igual que el cotizador de la web
 const REGLAS = {
@@ -172,8 +173,9 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     id: String(c.id), invoiceId: String(c.factura_id), invoiceCode: c.factura_codigo, invoiceDate: c.fecha_factura, invoiceTotal: Number(c.factura_total),
     invoiceStatus: c.factura_estado, advisorId: c.asesora_id ? `u${c.asesora_id}` : '', advisorName: c.asesora_nombre || '',
     clientId: c.cliente_id ? `c${c.cliente_id}` : '', clientCode: c.codigo_cliente || '', clientName: [c.cliente_nombre, c.cliente_apellido].filter(Boolean).join(' '),
-    base: Number(c.base), rule: c.regla, ruleLabel: REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
+    base: Number(c.base), rule: c.regla, ruleLabel: fcl.isFcl(c.regla) ? 'FCL · '+fcl.TIPOS[c.regla.slice(4)] : REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
     status: c.estado, paidDate: c.fecha_pago || '',
+    category: fcl.isFcl(c.regla) ? 'fcl' : 'general', components: fcl.componentes(c.regla),
   });
 
   async function cargarFactura(id, user) {
@@ -324,18 +326,24 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   });
 
   app.post('/api/facturas/:id/anular', auth, soloAdmin, async (req, res) => {
+    let tx;
     try {
-      const { f, error } = await cargarFactura(intId(req.params.id), req.user);
-      if (error) return res.status(error[0]).json({ error: error[1] });
-      if (f.estado === 'anulada') return res.status(409).json({ error: 'La factura ya está anulada' });
-      if (Number(f.pagado) > 0) return res.status(409).json({ error: 'La factura tiene pagos registrados; elimínalos antes de anularla' });
-      const c = (await db.query('SELECT estado FROM comisiones WHERE factura_id=$1', [f.id])).rows[0];
-      if (c && c.estado === 'pagada') return res.status(409).json({ error: 'La comisión de esta factura ya se pagó; no se puede anular' });
-      await db.query("UPDATE facturas SET estado='anulada' WHERE id=$1", [f.id]);
-      await db.query("UPDATE comisiones SET estado='anulada' WHERE factura_id=$1", [f.id]);
-      await logAction(req.user.id, `Factura ${f.codigo} anulada`, 'facturas', f.id, 'Sus etiquetas quedan libres para volver a facturarse.');
-      res.json({ ok: true });
-    } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo anular la factura' }); }
+      tx=await db.connect();await tx.query('BEGIN');
+      await tx.query('UPDATE facturas SET pagado=pagado WHERE id=$1',[intId(req.params.id)]);
+      const f=(await tx.query('SELECT * FROM facturas WHERE id=$1',[intId(req.params.id)])).rows[0];
+      const reject=async(status,error)=>{await tx.query('ROLLBACK');return res.status(status).json({error});};
+      if(!f)return await reject(404,'Factura no encontrada');
+      if(f.estado==='anulada')return await reject(409,'La factura ya está anulada');
+      if(Number(f.pagado)>0)return await reject(409,'La factura tiene pagos registrados; elimínalos antes de anularla');
+      const c=(await tx.query('SELECT estado FROM comisiones WHERE factura_id=$1',[f.id])).rows[0];
+      if(c?.estado==='pagada')return await reject(409,'La comisión de esta factura ya se pagó; no se puede anular');
+      await tx.query("UPDATE facturas SET estado='anulada' WHERE id=$1",[f.id]);
+      await tx.query("UPDATE comisiones SET estado='anulada' WHERE factura_id=$1",[f.id]);
+      await tx.query('COMMIT');
+      await logAction(req.user.id, 'Factura '+f.codigo+' anulada','facturas',f.id,'Sus servicios quedan libres para volver a facturarse.');
+      res.json({ok:true});
+    }catch(e){if(tx)await tx.query('ROLLBACK').catch(()=>{});console.error(e);res.status(500).json({error:'No se pudo anular la factura'});}
+    finally{if(tx)tx.release();}
   });
 
   /* ----- pagos ----- */
@@ -358,7 +366,8 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       try {
         await tx.query('BEGIN');
         await tx.query('UPDATE facturas SET pagado=pagado WHERE id=$1', [f.id]);
-        const actual = (await tx.query('SELECT total,COALESCE((SELECT SUM(monto) FROM factura_pagos WHERE factura_id=$1),0) AS abonado FROM facturas WHERE id=$1', [f.id])).rows[0];
+        const actual = (await tx.query('SELECT estado,total,COALESCE((SELECT SUM(monto) FROM factura_pagos WHERE factura_id=$1),0) AS abonado FROM facturas WHERE id=$1', [f.id])).rows[0];
+        if(actual.estado==='anulada'){await tx.query('ROLLBACK');return res.status(409).json({error:'La factura está anulada'});}
         const saldo = r2(Number(actual.total) - Number(actual.abonado));
         if (r2(monto) > saldo + 0.005) { await tx.query('ROLLBACK'); return res.status(400).json({ error: `El abono supera el saldo pendiente ($${saldo.toFixed(2)})` }); }
         await tx.query('INSERT INTO factura_pagos(factura_id,fecha,monto,metodo,referencia,creado_por) VALUES($1,$2,$3,$4,$5,$6)', [f.id, dia, r2(monto), texto(req.body?.method, 100), texto(req.body?.reference, 150), req.user.id]);
@@ -537,6 +546,11 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         byClient: [...porCliente.values()].sort((a, b) => b.generated - a.generated),
         byAdvisor: [...porAsesor.values()].sort((a, b) => b.generated - a.generated),
         rule: admin ? null : await reglaDe(db, req.user.id),
+        byType: ['general','fcl_carga','fcl_nacionalizacion'].map(type=>{
+          const parts=vigentes.flatMap(c=>(c.category==='fcl'?c.components:[{type:'general',amount:c.amount}]).filter(p=>p.type===type).map(p=>({...p,status:c.status})));
+          const sum=state=>r2(parts.filter(p=>!state||p.status===state).reduce((n,p)=>n+p.amount,0));
+          return {type,label:{general:'Comisiones generales',fcl_carga:'FCL · carga',fcl_nacionalizacion:'FCL · nacionalización'}[type],generated:sum(),pending:sum('pendiente'),paid:sum('pagada')};
+        }),
         rules: REGLAS,
       });
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron cargar las comisiones' }); }
@@ -596,14 +610,14 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   /** Vuelve a calcular las comisiones PENDIENTES con la regla vigente. Las pagadas no se tocan nunca. */
   app.post('/api/comisiones/recalcular', auth, soloAdmin, async (req, res) => {
     try {
-      const pend = (await db.query(`SELECT m.id,m.factura_id,m.asesora_id,f.total FROM comisiones m JOIN facturas f ON f.id=m.factura_id WHERE m.estado='pendiente' AND f.estado='emitida'`)).rows;
+      const pend = (await db.query(`SELECT m.id,m.factura_id,m.asesora_id,f.total FROM comisiones m JOIN facturas f ON f.id=m.factura_id WHERE m.estado='pendiente' AND f.estado='emitida' AND m.regla NOT IN ('fcl_carga','fcl_nacionalizacion','fcl_ambos')`)).rows;
       let cambiadas = 0;
       for (const m of pend) {
         const filas = (await db.query('SELECT cbm,tarifa_maritima,monto_acordado FROM factura_items WHERE factura_id=$1', [m.factura_id]).catch(() => db.query('SELECT cbm,tarifa_maritima FROM factura_items WHERE factura_id=$1', [m.factura_id]))).rows;
         const items = filas.map((i) => ({ cbm: Number(i.cbm), tarifaMaritima: Number(i.tarifa_maritima), montoAcordado: i.monto_acordado != null ? Number(i.monto_acordado) : null }));
         const regla = await reglaDe(db, m.asesora_id);
         const c = calcularComision(regla, items, Number(m.total));
-        await db.query('UPDATE comisiones SET base=$1,regla=$2,tasa=$3,monto=$4 WHERE id=$5', [c.base, regla.tipo, regla.valor, c.monto, m.id]);
+        await db.query("UPDATE comisiones SET base=$1,regla=$2,tasa=$3,monto=$4 WHERE id=$5 AND estado='pendiente' AND regla NOT IN ('fcl_carga','fcl_nacionalizacion','fcl_ambos')", [c.base, regla.tipo, regla.valor, c.monto, m.id]);
         cambiadas++;
       }
       await logAction(req.user.id, 'Comisiones pendientes recalculadas', 'comisiones', 0, `${cambiadas} comisión(es).`);
@@ -611,15 +625,21 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron recalcular las comisiones' }); }
   });
 
-  app.post('/api/comisiones/pagar', auth, soloAdmin, async (req, res) => {
+  app.post('/api/comisiones/pagar', auth, soloAdmin, async (req,res)=>{
+    let tx;
     try {
-      const ids = (Array.isArray(req.body?.ids) ? req.body.ids : []).map(intId).filter(Number.isInteger).slice(0, 500);
-      if (!ids.length) return res.status(400).json({ error: 'Elige al menos una comisión' });
-      const dia = fecha(req.body?.date) || new Date().toISOString().slice(0, 10);
-      const r = await db.query("UPDATE comisiones SET estado='pagada',fecha_pago=$1,pagado_por=$2 WHERE estado='pendiente' AND id = ANY($3::int[])", [dia, req.user.id, ids]);
-      await logAction(req.user.id, 'Comisiones pagadas', 'comisiones', 0, `${r.rowCount} comisión(es) marcadas como pagadas el ${dia}.`);
-      res.json({ ok: true, paid: r.rowCount });
-    } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron marcar las comisiones' }); }
+      const ids=[...new Set((Array.isArray(req.body?.ids)?req.body.ids:[]).map(intId).filter(Number.isInteger))].slice(0,500);
+      if(!ids.length)return res.status(400).json({error:'Elige al menos una comisión'});
+      const dia=fecha(req.body?.date)||new Date().toISOString().slice(0,10);
+      tx=await db.connect();await tx.query('BEGIN');
+      const invoices=(await tx.query('SELECT DISTINCT factura_id FROM comisiones WHERE id=ANY($1::int[]) ORDER BY factura_id',[ids])).rows;
+      for(const f of invoices)await tx.query('UPDATE facturas SET pagado=pagado WHERE id=$1',[f.factura_id]);
+      const r=await tx.query("UPDATE comisiones SET estado='pagada',fecha_pago=$1,pagado_por=$2 WHERE estado='pendiente' AND id=ANY($3::int[]) AND EXISTS(SELECT 1 FROM facturas f WHERE f.id=comisiones.factura_id AND f.estado='emitida')",[dia,req.user.id,ids]);
+      await tx.query('COMMIT');
+      await logAction(req.user.id,'Comisiones pagadas','comisiones',0,r.rowCount+' comisión(es) marcadas como pagadas el '+dia+'.');
+      res.json({ok:true,paid:r.rowCount});
+    }catch(e){if(tx)await tx.query('ROLLBACK').catch(()=>{});console.error(e);res.status(500).json({error:'No se pudieron marcar las comisiones'});}
+    finally{if(tx)tx.release();}
   });
 
   /* ----- Recibo de pago de comisiones (PDF) ----- */
@@ -659,8 +679,8 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       doc.fillColor('#001E52').font('Helvetica').fontSize(9);
       for (const c of filas) {
         if (y > 700) { doc.addPage(); y = 40; }
-        const regla = c.rule === 'fijo_cbm' ? `${usd(c.rate)}/CBM` : `${c.rate}% ${c.rule === 'porcentaje_flete' ? 'flete' : 'total'}`;
-        const fila = [c.paidDate, c.invoiceCode, `${c.clientCode ? c.clientCode + ' · ' : ''}${c.clientName}`, c.rule === 'fijo_cbm' ? `${c.base} CBM` : usd(c.base), regla, usd(c.amount)];
+        const regla = fcl.isFcl(c.rule) ? 'FCL fijo' : c.rule === 'fijo_cbm' ? `${usd(c.rate)}/CBM` : `${c.rate}% ${c.rule === 'porcentaje_flete' ? 'flete' : 'total'}`;
+        const fila = [c.paidDate, c.invoiceCode, `${c.clientCode ? c.clientCode + ' · ' : ''}${c.clientName}`, fcl.isFcl(c.rule) ? '1 operación' : c.rule === 'fijo_cbm' ? `${c.base} CBM` : usd(c.base), regla, usd(c.amount)];
         cols.forEach(([x, w], k) => doc.text(fila[k], x + 3, y + 4, { width: w - 6, ellipsis: true, lineBreak: false }));
         y += 18;
         doc.moveTo(40, y).lineTo(555, y).strokeColor('#cdd6e3').lineWidth(0.5).stroke();

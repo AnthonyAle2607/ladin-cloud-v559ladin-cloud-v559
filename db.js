@@ -188,6 +188,7 @@ const db = {
     if (!useSQLite) pgPool.on(event, handler);
   },
 
+  isPostgres: () => !useSQLite,
   initCheck: testConnection,
   opcionesSsl
 };

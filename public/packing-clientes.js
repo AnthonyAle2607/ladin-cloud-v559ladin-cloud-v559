@@ -57,17 +57,17 @@
     if (currentView !== VISTA || !page()) return;
     if (verTodos) lista = lista.filter((p) => p.estado !== 'descartado');
     page().innerHTML = `
-      <div class="page-head"><div><h1>Packing lists de clientes</h1><p>Los envían los clientes desde la app; la IA revisa que sean packing lists y lee cajas, CBM y mercancía. Vincúlalos a su etiqueta para comparar con lo que llenaste.</p></div>
+      <div class="page-head"><div><h1>Packing lists de clientes</h1><p>Los envían los clientes desde la app; la IA revisa que sean packing lists y lee cajas, CBM y mercancía. Vincúlalos a su shipping mark para comparar con lo que llenaste.</p></div>
         <div class="row"><label class="wt-check" style="margin:0"><input type="checkbox" id="pkTodos" ${verTodos ? 'checked' : ''}> Ver también los ya vinculados</label></div></div>
-      <div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Recibido</th><th>Cliente</th><th>Lo que leyó la IA</th><th>Etiqueta</th><th></th></tr></thead><tbody>
+      <div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Recibido</th><th>Cliente</th><th>Lo que leyó la IA</th><th>Shipping mark</th><th></th></tr></thead><tbody>
         ${lista.map((p) => {
           const propias = db.labels.filter((l) => sameRefId(l.clientId, p.clienteId));
           return `<tr><td>${esc(fecha(p.fecha))}</td>
             <td><span class="code-pill">${esc(p.clienteCodigo || '—')}</span> <b>${esc(p.clienteNombre)}</b></td>
             <td>${lectura(p)}</td>
             <td>${p.etiquetaId ? `<span class="code-pill">${esc(p.etiquetaNumero)}</span>` : propias.length
-              ? `<select data-pk-etq="${esc(p.id)}" aria-label="Etiqueta"><option value="">Elegir etiqueta…</option>${propias.map((l) => `<option value="${esc(l.id)}">${esc(l.number)}</option>`).join('')}</select>`
-              : '<span class="fx-muted">El cliente no tiene etiquetas aún: créala y vuelve.</span>'}</td>
+              ? `<select data-pk-etq="${esc(p.id)}" aria-label="Shipping mark"><option value="">Elegir shipping mark…</option>${propias.map((l) => `<option value="${esc(l.id)}">${esc(l.number)}</option>`).join('')}</select>`
+              : '<span class="fx-muted">El cliente no tiene shipping marks aún: créala y vuelve.</span>'}</td>
             <td><div class="fx-table-actions"><button class="btn btn-secondary btn-sm" data-pk-ver="${esc(p.id)}">Ver archivo</button>${p.etiquetaId ? '' : `<button class="btn btn-secondary btn-sm" data-pk-descartar="${esc(p.id)}">Descartar</button>`}</div></td></tr>`;
         }).join('') || `<tr><td colspan="5"><div class="empty compact">${verTodos ? 'Todavía no hay packing lists de clientes.' : 'No hay packing lists pendientes de vincular.'}</div></td></tr>`}
       </tbody></table></div></div>`;
@@ -75,7 +75,7 @@
     document.querySelectorAll('[data-pk-ver]').forEach((b) => (b.onclick = () => abrirArchivo(lista.find((p) => p.id === b.dataset.pkVer))));
     document.querySelectorAll('[data-pk-etq]').forEach((s) => (s.onchange = async () => {
       if (!s.value) return;
-      try { await api(`/api/packing-clientes/${encodeURIComponent(s.dataset.pkEtq)}`, { method: 'PUT', body: JSON.stringify({ etiquetaId: s.value }) }); toast('Packing list vinculado a la etiqueta'); mostrar(); } catch (e) { toast(e.message); }
+      try { await api(`/api/packing-clientes/${encodeURIComponent(s.dataset.pkEtq)}`, { method: 'PUT', body: JSON.stringify({ etiquetaId: s.value }) }); toast('Packing list vinculado a la shipping mark'); mostrar(); } catch (e) { toast(e.message); }
     }));
     document.querySelectorAll('[data-pk-descartar]').forEach((b) => (b.onclick = async () => {
       if (!confirm('¿Descartar este packing list? El cliente dejará de verlo en su app.')) return;
@@ -111,9 +111,9 @@
     if (!caja) return;
     const leido = suyos.filter((p) => p.estado !== 'descartado').find((p) => p.datos);
     const sinLeer = suyos.filter((p) => p.estado !== 'descartado' && !p.datos);
-    const vincular = sueltos.length ? `<div style="margin-top:10px"><b>El cliente envió ${sueltos.length} packing list(s) sin etiqueta:</b>${sueltos.map((p) => `<div class="fx-rule-row"><span>${esc(fecha(p.fecha))} · ${lectura(p)}</span><span><button class="btn btn-secondary btn-sm" type="button" data-pk-ver2="${esc(p.id)}">Ver</button> <button class="btn btn-primary btn-sm" type="button" data-pk-vincular="${esc(p.id)}">Vincular a esta etiqueta</button></span></div>`).join('')}</div>` : '';
+    const vincular = sueltos.length ? `<div style="margin-top:10px"><b>El cliente envió ${sueltos.length} packing list(s) sin shipping mark:</b>${sueltos.map((p) => `<div class="fx-rule-row"><span>${esc(fecha(p.fecha))} · ${lectura(p)}</span><span><button class="btn btn-secondary btn-sm" type="button" data-pk-ver2="${esc(p.id)}">Ver</button> <button class="btn btn-primary btn-sm" type="button" data-pk-vincular="${esc(p.id)}">Vincular a esta shipping mark</button></span></div>`).join('')}</div>` : '';
     if (!leido) {
-      caja.innerHTML = `<h3>Packing list del cliente</h3><p class="fx-muted" style="margin:0">${sinLeer.length ? `El cliente envió ${sinLeer.length} archivo(s) que la IA no pudo revisar: ábrelos y compara a mano.` : 'El cliente aún no ha enviado el packing list de esta etiqueta desde su app.'}</p>${sinLeer.map((p) => `<button class="btn btn-secondary btn-sm" type="button" data-pk-ver2="${esc(p.id)}" style="margin-top:6px">Ver ${esc(p.nombre)}</button>`).join(' ')}${vincular}`;
+      caja.innerHTML = `<h3>Packing list del cliente</h3><p class="fx-muted" style="margin:0">${sinLeer.length ? `El cliente envió ${sinLeer.length} archivo(s) que la IA no pudo revisar: ábrelos y compara a mano.` : 'El cliente aún no ha enviado el packing list de esta shipping mark desde su app.'}</p>${sinLeer.map((p) => `<button class="btn btn-secondary btn-sm" type="button" data-pk-ver2="${esc(p.id)}" style="margin-top:6px">Ver ${esc(p.nombre)}</button>`).join(' ')}${vincular}`;
     } else {
       caja.innerHTML = `<h3>Packing list del cliente</h3>
         <p class="fx-muted" style="margin:0 0 8px">Enviado desde la app el ${esc(fecha(leido.fecha))}${leido.datos.proveedor ? ` · ${esc(leido.datos.proveedor)}` : ''}. Compara con lo que llenaste:</p>
@@ -159,6 +159,6 @@
     const cuerpo = document.querySelector('#modal .modal-body');
     if (!cuerpo) return;
     if (existing?.id) cajaEtiqueta(cuerpo, existing);
-    else cuerpo.insertAdjacentHTML('beforeend', '<div class="fx-box" style="margin-top:14px"><h3>Packing list del cliente</h3><span class="fx-muted">Llena los datos a mano. Si el cliente envió su packing list desde la app, guarda la etiqueta y ábrela de nuevo para compararlo y vincularlo.</span></div>');
+    else cuerpo.insertAdjacentHTML('beforeend', '<div class="fx-box" style="margin-top:14px"><h3>Packing list del cliente</h3><span class="fx-muted">Llena los datos a mano. Si el cliente envió su packing list desde la app, guarda la shipping mark y ábrela de nuevo para compararlo y vincularlo.</span></div>');
   };
 })();
