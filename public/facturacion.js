@@ -74,40 +74,42 @@
   let filtroEstado = '';
   let filtroAsesorFac = ''; // solo el administrador: vista por asesor (código de asesor)
 
-  let porFacturarSolicitud = 0;
-  let porFacturarEnCurso = null;
-
-  async function refrescarPorFacturar() {
-    const kpi = $('fxPorFacturar');
-    if (currentView !== 'billing' || document.hidden || !kpi) return;
-    const q = new URLSearchParams();
-    if (isAdmin() && filtroAsesorFac) q.set('asesora', filtroAsesorFac);
-    const mes = window.Periodo?.valor();
-    if (mes) q.set('mes', mes);
-    const ruta = '/api/facturas/por-facturar' + (q.size ? '?' + q : '');
-    if (porFacturarEnCurso?.kpi === kpi && porFacturarEnCurso.ruta === ruta) return;
-    porFacturarEnCurso = { kpi, ruta };
-    const solicitud = ++porFacturarSolicitud;
-    const vigente = () => solicitud === porFacturarSolicitud && currentView === 'billing' && $('fxPorFacturar') === kpi;
-    try {
-      const d = await api(ruta);
-      if (!vigente()) return;
-      const monto = usd(d.total), detalle = `${d.labels} etiqueta(s) con monto acordado sin facturar`;
-      if (kpi.querySelector('b').textContent !== monto) kpi.querySelector('b').textContent = monto;
-      if (kpi.querySelector('small').textContent !== detalle) kpi.querySelector('small').textContent = detalle;
-    } catch (_) {
-      if (!vigente()) return;
-      kpi.querySelector('b').textContent = '—';
-      kpi.querySelector('small').textContent = 'No se pudo actualizar. Se reintentará.';
-    } finally {
-      if (solicitud === porFacturarSolicitud) porFacturarEnCurso = null;
-    }
+  function resumenEnVivo(vista, id, endpoint, filtroAsesora, describir) {
+    const enCurso = new WeakSet();
+    return async () => {
+      const kpi = $(id);
+      if (currentView !== vista || document.hidden || !kpi || enCurso.has(kpi)) return;
+      const q = new URLSearchParams();
+      const asesora = filtroAsesora();
+      if (isAdmin() && asesora) q.set('asesora', asesora);
+      const mes = window.Periodo?.valor();
+      if (mes) q.set('mes', mes);
+      enCurso.add(kpi);
+      const vigente = () => currentView === vista && $(id) === kpi;
+      try {
+        const d = await api(endpoint + (q.size ? '?' + q : ''));
+        if (!vigente()) return;
+        const monto = usd(d.total), detalle = describir(d);
+        if (kpi.querySelector('b').textContent !== monto) kpi.querySelector('b').textContent = monto;
+        if (kpi.querySelector('small').textContent !== detalle) kpi.querySelector('small').textContent = detalle;
+      } catch (_) {
+        if (!vigente()) return;
+        kpi.querySelector('b').textContent = '—';
+        kpi.querySelector('small').textContent = 'No se pudo actualizar. Se reintentará.';
+      } finally { enCurso.delete(kpi); }
+    };
   }
 
+  const refrescarPorFacturar = resumenEnVivo('billing', 'fxPorFacturar', '/api/facturas/por-facturar',
+    () => filtroAsesorFac, (d) => `${d.labels} etiqueta(s) con monto acordado sin facturar`);
+  const refrescarComisionEstimada = resumenEnVivo('commissions', 'comEstimada', '/api/comisiones/estimadas',
+    () => comFiltroAsesor, (d) => `${d.labels} etiqueta(s) con proyección. No es un saldo a pagar.`);
+
   // También recoge cambios hechos en otra sesión. No consulta si la vista no está visible.
-  window.setInterval(refrescarPorFacturar, 15000);
-  document.addEventListener('visibilitychange', refrescarPorFacturar);
-  window.addEventListener('focus', refrescarPorFacturar);
+  const refrescarResumenes = () => currentView === 'commissions' ? refrescarComisionEstimada() : refrescarPorFacturar();
+  window.setInterval(refrescarResumenes, 15000);
+  document.addEventListener('visibilitychange', refrescarResumenes);
+  window.addEventListener('focus', refrescarResumenes);
 
   async function mostrarFacturacion() {
     page().innerHTML = cargando('Facturación');
@@ -425,6 +427,7 @@
     const asesoras = db.users.filter((u) => u.role === 'asesora' && u.active);
 
     const kpis = `<div class="fx-kpis">
+      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="Proyectada sobre etiquetas sin factura, según su monto acordado y la regla vigente. No incluye extras de factura ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
       <div class="fx-kpi"><span>Generadas</span><b>${usd(t.generated)}</b></div>
       <div class="fx-kpi"><span>Pendientes de pago</span><b>${usd(t.pending)}</b></div>
       <div class="fx-kpi"><span>Pagadas</span><b>${usd(t.paid)}</b></div></div>`;
@@ -459,6 +462,7 @@
     </tbody></table></div></div>`;
 
     page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones generadas por las facturas de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${porAsesor}${filtros}${detalle}`;
+    refrescarComisionEstimada();
 
     document.querySelectorAll('[data-recibo]').forEach((b) => (b.onclick = () => reciboModal(b.dataset.recibo, b.dataset.nombre)));
     $('comExport')?.addEventListener('click',()=>{

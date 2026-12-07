@@ -21,7 +21,7 @@ before(async()=>{
  await pool.query(`CREATE TABLE usuarios(id SERIAL PRIMARY KEY,nombre TEXT,email TEXT,rol TEXT,activo BOOLEAN DEFAULT TRUE,codigo_asesora TEXT);
  CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id));
  CREATE TABLE contenedores(id SERIAL PRIMARY KEY,numero TEXT,fecha_estimada DATE,fecha_llegada DATE);
- CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),costo_cliente_usd NUMERIC(12,2),cbm_real_china NUMERIC(12,3),cbm_packing_list NUMERIC(12,3),fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
  INSERT INTO usuarios(nombre,rol,codigo_asesora) VALUES('Admin','admin',NULL),('Asesora Uno','asesora','ASE-001'),('Asesora Dos','asesora','ASE-002'),('Operaciones','operaciones',NULL),('Almacén','almacen',NULL);
  INSERT INTO clientes(nombre,apellido,codigo_cliente,telefono,asesora_id) VALUES('Cliente','Prueba','CCCN-G-0001','04140000000',2);
  INSERT INTO contenedores(numero,fecha_estimada) VALUES('FCL-TEST','2027-01-10');`);
@@ -114,6 +114,20 @@ test('carrera entre anulación y pago nunca paga comisión de factura anulada',a
  await Promise.all([req('/facturas/'+f.id+'/anular',1,'POST'),req('/comisiones/pagar',1,'POST',{ids:[c.id]})]);
  const row=(await pool.query('SELECT f.estado AS factura,c.estado AS comision FROM facturas f JOIN comisiones c ON c.factura_id=f.id WHERE f.id=$1',[f.id])).rows[0];
  assert(row.factura==='anulada'?row.comision==='anulada':row.comision==='pagada');
+});
+test('la comisión estimada no es pagadera y sale al facturar la etiqueta', async () => {
+ const before = (await ok('/comisiones')).totals;
+ const { rows: [label] } = await pool.query(`INSERT INTO etiquetas(cliente_id,asesora_id,costo_cliente_usd,cbm_packing_list,fecha_creacion)
+   VALUES(1,2,1000,2,'2026-12-04') RETURNING id`);
+ assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2&mes=2026-12'),{total:200,labels:1});
+ assert.deepEqual((await ok('/comisiones')).totals,before);
+ assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2',3),{total:0,labels:0});
+ assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0});
+ const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items:[{description:'Flete',labelId:'l'+label.id,cbm:2,agreedAmount:1000}]});
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0});
+ assert.equal((await ok('/comisiones')).totals.pending,before.pending+200);
+ await ok('/facturas/'+f.id+'/anular',1,'POST');
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:200,labels:1});
 });
 test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
  const {chromium}=require('playwright'),browser=await chromium.launch({channel:process.env.TEST_BROWSER_CHANNEL||'msedge',headless:true});
