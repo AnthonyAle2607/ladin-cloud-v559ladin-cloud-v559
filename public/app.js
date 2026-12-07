@@ -463,8 +463,62 @@ function labelModal(existing=null,presetClientId='',presetParentId=''){
 
 function containerModal(existing=null){if(me()?.role!=='admin')return toast('Solo el administrador puede administrar contenedores');const c=existing||{};openModal(existing?'Editar contenedor':'Nuevo contenedor',`<div class="form-grid">${field('mNumber','Número',c.number||'')}${field('mOrigin','Origen',c.origin||'Yiwu')}${field('mDeparture','ATD · Fecha real de salida',String(c.departure||'').slice(0,10),'date')}${field('mEta','ETA · Fecha estimada de llegada',String(c.eta||'').slice(0,10),'date')}${selectField('mStatus','Estado',[['prep','Preparando'],['transit','En tránsito'],['ve','En Venezuela'],['done','Entregado'],['closed','Cerrado']],c.status||'prep')}${field('mArrival','Llegada real a Venezuela',String(c.arrival||'').slice(0,10),'date')}</div><p class="muted" style="margin:-4px 0 10px;font-size:13px">La cobranza cuenta los días desde la llegada a Venezuela. Si la dejas vacía, al marcar «En Venezuela» se toma la fecha de hoy.</p>${field('mNotes','Observaciones',c.notes||'')}`,`<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="modalSave">${existing?'Guardar cambios':'Crear contenedor'}</button>`);document.getElementById('modalCancel').onclick=closeModal;document.getElementById('modalSave').onclick=async()=>{const p={number:document.getElementById('mNumber').value.trim(),origin:document.getElementById('mOrigin').value.trim(),departure:document.getElementById('mDeparture').value,eta:document.getElementById('mEta').value,status:document.getElementById('mStatus').value,notes:document.getElementById('mNotes').value.trim(),arrival:document.getElementById('mArrival')?.value||''};try{if(existing)await api(`/api/contenedores/${existing.id}`,{method:'PUT',body:JSON.stringify(p)});else await api('/api/contenedores',{method:'POST',body:JSON.stringify(p)});await loadRemote();closeModal();renderView();toast(existing?'Contenedor actualizado':'Contenedor creado')}catch(e){toast(e.message)}}}
 
-function transferClientRows(sourceId){const clients=db.clients.filter(c=>c.advisorId===sourceId);return clients.length?clients.map(c=>`<label class="check-row"><input type="checkbox" class="transfer-client" value="${c.id}" checked><span><b>${esc(c.code||'—')}</b> · ${esc(c.name)}</span><small>${badgeStatus('client',c.status)}</small></label>`).join(''):'<div class="empty compact">Esta asesora no tiene clientes asignados.</div>'}
-function reassignModal(sourceId=''){if(me()?.role!=='admin')return;const advisors=db.users.filter(u=>u.role==='asesora');const owners=[...advisors,...db.users.filter(u=>u.role==='admin'&&db.clients.some(c=>sameRefId(c.advisorId,u.id)))];const source=sourceId||advisors[0]?.id||'';const targets=advisors.filter(u=>u.id!==source&&u.active);openModal('Reasignar cartera',`<div class="modal-intro"><span class="modal-kicker">Administrador</span><h3>Mover clientes entre asesoras</h3><p>Puedes mover toda la cartera o seleccionar clientes concretos. Si eliges varias asesoras destino, los clientes se repartirán automáticamente entre ellas. Sus shipping marks seguirán vinculadas a cada cliente.</p></div><div class="transfer-grid"><div class="transfer-panel"><div class="field"><label>Asesora de origen</label><select id="transferSource">${owners.map(u=>`<option value="${u.id}" ${u.id===source?'selected':''}>${esc(u.name)}${u.role==='admin'?' · Administrador':u.active?'':' · Inactiva'}</option>`).join('')}</select></div><div class="panel-title"><span>Clientes de esta asesora</span><button class="link-btn" id="toggleAllClients">Desmarcar todos</button></div><div id="transferClients" class="checkbox-list">${transferClientRows(source)}</div></div><div class="transfer-panel"><div class="panel-title"><span>Asesoras destino</span><small>Selecciona una o varias</small></div><div class="checkbox-list target-list">${targets.length?targets.map(u=>`<label class="check-row"><input type="checkbox" class="transfer-target" value="${u.id}"><span>${esc(u.name)}</span><small>${u.active?'Activa':'Inactiva'}</small></label>`).join(''):'<div class="empty compact">No hay otras asesoras activas disponibles.</div>'}</div></div></div>`,`<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="modalReassign">Reasignar seleccionados</button>`);document.getElementById('modalCancel').onclick=closeModal;const src=document.getElementById('transferSource');src.onchange=()=>{const newSource=src.value;document.getElementById('transferClients').innerHTML=transferClientRows(newSource);document.querySelectorAll('.transfer-target').forEach(x=>x.checked=false)};document.getElementById('toggleAllClients').onclick=()=>{const boxes=[...document.querySelectorAll('.transfer-client')];const all=boxes.length&&boxes.every(b=>b.checked);boxes.forEach(b=>b.checked=!all);document.getElementById('toggleAllClients').textContent=all?'Seleccionar todos':'Desmarcar todos'};document.getElementById('modalReassign').onclick=async()=>{const sourceAdvisorId=src.value;const clientIds=[...document.querySelectorAll('.transfer-client:checked')].map(x=>x.value);const targetAdvisorIds=[...document.querySelectorAll('.transfer-target:checked')].map(x=>x.value);if(!targetAdvisorIds.length)return toast('Selecciona al menos una asesora destino');if(!clientIds.length)return toast('Selecciona al menos un cliente');try{const r=await api('/api/admin/reassign-clients',{method:'POST',body:JSON.stringify({sourceAdvisorId,targetAdvisorIds,clientIds})});await loadRemote();closeModal();renderView();toast(`${r.moved} cliente(s) reasignado(s) · ${r.labels} shipping mark(s) conservadas`)}catch(e){toast(e.message)}}}
+function transferClientRows(sourceId, selected = true) {
+  const clients = db.clients.filter(c => sameRefId(c.advisorId, sourceId));
+  return clients.length ? clients.map(c => `<label class="check-row"><input type="checkbox" class="transfer-client" value="${c.id}" ${selected ? 'checked' : ''}><span><b>${esc(c.code || '—')}</b> · ${esc(c.name)}</span><small>${badgeStatus('client', c.status)}</small></label>`).join('') : '<div class="empty compact">Esta asesora no tiene clientes asignados.</div>';
+}
+function reassignModal(sourceId = '') {
+  if (me()?.role !== 'admin') return;
+  const advisors = db.users.filter(u => u.role === 'asesora');
+  const owners = [...advisors, ...db.users.filter(u => u.role === 'admin' && db.clients.some(c => sameRefId(c.advisorId, u.id)))];
+  const source = owners.find(u => sameRefId(u.id, sourceId))?.id || owners[0]?.id || '';
+  openModal('Reasignar cartera', `<div class="modal-intro"><span class="modal-kicker">Administrador</span>
+    <h3>Mover clientes, etiquetas y comisiones</h3>
+    <p>Las etiquetas principales y secundarias, la comisión estimada y las comisiones LCL pendientes pasan a la asesora destino. Las comisiones ya pagadas no cambian.</p></div>
+    <div class="transfer-grid"><div class="transfer-panel">
+    <div class="field"><label for="transferSource">Asesora de origen</label><select id="transferSource">${owners.map(u => `<option value="${u.id}" ${u.id === source ? 'selected' : ''}>${esc(u.name)}${u.role === 'admin' ? ' · Administrador' : u.active ? '' : ' · Inactiva'}</option>`).join('')}</select></div>
+    <div class="panel-title"><span>Clientes de esta asesora</span><button type="button" class="link-btn" id="toggleAllClients">Desmarcar todos</button></div>
+    <div id="transferClients" class="checkbox-list"></div></div>
+    <div class="transfer-panel"><div class="panel-title"><span>Asesoras destino</span><small>Una o varias</small></div>
+    <div id="transferTargets" class="checkbox-list target-list"></div>
+    <label class="check-row"><input type="checkbox" id="transferSync"><span>Sincronizar con asesora actual</span></label>
+    <small>Para clientes trasladados antes de este cambio. Corrige las etiquetas y comisiones LCL pendientes sin mover el cliente.</small>
+    </div></div>`, '<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="modalReassign">Reasignar seleccionados</button>');
+  const get = id => document.getElementById(id);
+  const sourceSelect = get('transferSource'), sync = get('transferSync'), submit = get('modalReassign');
+  const clientBoxes = () => [...document.querySelectorAll('.transfer-client')];
+  const refreshToggle = () => { const b = clientBoxes(); get('toggleAllClients').textContent = b.length && b.every(x => x.checked) ? 'Desmarcar todos' : 'Seleccionar todos'; };
+  const refreshTransfer = () => {
+    const targets = advisors.filter(u => !sameRefId(u.id, sourceSelect.value) && u.active);
+    get('transferClients').innerHTML = transferClientRows(sourceSelect.value, !sync.checked);
+    get('transferTargets').innerHTML = sync.checked ? '' : targets.map(u => `<label class="check-row"><input type="checkbox" class="transfer-target" value="${u.id}"><span>${esc(u.name)}</span></label>`).join('') || '<div class="empty compact">No hay otras asesoras activas disponibles.</div>';
+    submit.textContent = sync.checked ? 'Sincronizar seleccionados' : 'Reasignar seleccionados';
+    refreshToggle();
+  };
+  get('modalCancel').onclick = closeModal;
+  sourceSelect.onchange = sync.onchange = refreshTransfer;
+  get('transferClients').onchange = refreshToggle;
+  get('toggleAllClients').onclick = () => {
+    const boxes = clientBoxes(), all = boxes.length && boxes.every(x => x.checked);
+    boxes.forEach(x => { x.checked = !all; });
+    refreshToggle();
+  };
+  submit.onclick = async () => {
+    const clientIds = clientBoxes().filter(x => x.checked).map(x => x.value);
+    const targetAdvisorIds = [...document.querySelectorAll('.transfer-target:checked')].map(x => x.value);
+    const syncExisting = sync.checked;
+    if (!clientIds.length) return toast('Selecciona al menos un cliente');
+    if (!syncExisting && !targetAdvisorIds.length) return toast('Selecciona al menos una asesora destino');
+    submit.disabled = true;
+    try {
+      const r = await api('/api/admin/reassign-clients', {method:'POST', body:JSON.stringify({sourceAdvisorId:sourceSelect.value,targetAdvisorIds,clientIds,syncExisting})});
+      await loadRemote(); closeModal(); renderView();
+      toast(`${r.moved || r.synced} cliente(s) ${syncExisting ? 'sincronizado(s)' : 'reasignado(s)'} · ${r.labels} etiqueta(s) · ${r.commissions} comisión(es) LCL pendiente(s)`);
+    } catch (e) { toast(e.message); }
+    finally { submit.disabled = false; }
+  };
+  refreshTransfer();
+}
 
 function userModal(existing=null){if(me()?.role!=='admin')return;const u=existing||{};openModal(existing?'Editar usuario':'Nuevo usuario',`<div class="form-grid">${field('mName','Nombre',u.name||'')}${field('mEmail','Correo',u.email||'','email')}${selectField('mRole','Rol',[['asesora','Asesora'],['admin','Administrador'],['operaciones','Operaciones'],['almacen','Almacén']],u.role||'asesora')}<div class="field"><label>Código de asesora${(u.role||'asesora')==='asesora'?'':' (solo asesoras)'}</label><input id="mAdvisorCode" value="${esc(u.advisorCode||'')}" placeholder="Ej. ASE-001" ${(u.role||'asesora')==='asesora'?'':'disabled'}><small class="muted">Identificador único para reconocer a la asesora.</small></div>${selectField('mActive','Estado',[['true','Activo'],['false','Inactivo']],String(u.active!==false))}${field('mPass','Contraseña', '', 'password')}</div>`, `<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="modalSave">${existing?'Guardar cambios':'Crear usuario'}</button>`);document.getElementById('modalCancel').onclick=closeModal;document.getElementById('modalSave').onclick=async()=>{const role=document.getElementById('mRole').value;const payload={name:document.getElementById('mName').value.trim(),email:document.getElementById('mEmail').value.trim(),role,advisorCode:role==='asesora'?document.getElementById('mAdvisorCode').value.trim():'',active:document.getElementById('mActive').value==='true',password:document.getElementById('mPass').value};try{if(existing)await api(`/api/usuarios/${existing.id}`,{method:'PUT',body:JSON.stringify(payload)});else await api('/api/usuarios',{method:'POST',body:JSON.stringify(payload)});await loadRemote();closeModal();renderView();toast(existing?'Usuario actualizado':'Usuario creado')}catch(e){toast(e.message)}}}
 function confirmDelete(title,message,onConfirm){openModal(title,`<div class="delete-confirm"><div class="delete-icon">⚠️</div><p>${message}</p><small>Esta acción no se puede deshacer.</small></div>`,`<button class="btn btn-secondary" id="cancelDelete">Cancelar</button><button class="btn btn-danger" id="confirmDelete">Sí, borrar</button>`);document.getElementById('cancelDelete').onclick=closeModal;document.getElementById('confirmDelete').onclick=()=>{closeModal();onConfirm()}}
