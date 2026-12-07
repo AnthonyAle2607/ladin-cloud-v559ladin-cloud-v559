@@ -225,6 +225,35 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron cargar las facturas' }); }
   });
 
+  // Resumen calculado sobre las etiquetas guardadas, independiente del límite de la lista de facturas.
+  app.get('/api/facturas/por-facturar', auth, async (req, res) => {
+    try {
+      const params = [];
+      const filtros = [
+        'e.costo_cliente_usd > 0',
+        `NOT EXISTS (SELECT 1 FROM factura_items i JOIN facturas f ON f.id=i.factura_id
+          WHERE i.etiqueta_id=e.id AND f.estado<>'anulada')`,
+      ];
+      const asesora = req.user.rol === 'admin' ? intId(req.query.asesora) : req.user.id;
+      if (asesora) {
+        params.push(asesora);
+        filtros.push(`COALESCE(e.asesora_id,c.asesora_id)=$${params.length}`);
+      }
+      const mes = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(req.query.mes || ''));
+      if (mes) {
+        const siguiente = mes[2] === '12' ? `${String(Number(mes[1]) + 1).padStart(4, '0')}-01` : `${mes[1]}-${String(Number(mes[2]) + 1).padStart(2, '0')}`;
+        params.push(`${mes[0]}-01`, `${siguiente}-01`);
+        filtros.push(`e.fecha_creacion >= $${params.length - 1} AND e.fecha_creacion < $${params.length}`);
+      }
+      const { rows: [r] } = await db.query(`SELECT COUNT(*) AS cantidad, COALESCE(SUM(e.costo_cliente_usd),0) AS total
+        FROM etiquetas e JOIN clientes c ON c.id=e.cliente_id WHERE ${filtros.join(' AND ')}`, params);
+      res.json({ total: Number(r.total), labels: Number(r.cantidad) });
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: 'No se pudo cargar el monto por facturar' });
+    }
+  });
+
   /** Etiquetas del cliente todavía sin facturar, con las cifras listas para armar las líneas. */
   app.get('/api/facturas/pendientes/:clienteId', auth, soloAdmin, async (req, res) => {
     try {

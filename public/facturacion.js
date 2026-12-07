@@ -74,6 +74,41 @@
   let filtroEstado = '';
   let filtroAsesorFac = ''; // solo el administrador: vista por asesor (código de asesor)
 
+  let porFacturarSolicitud = 0;
+  let porFacturarEnCurso = null;
+
+  async function refrescarPorFacturar() {
+    const kpi = $('fxPorFacturar');
+    if (currentView !== 'billing' || document.hidden || !kpi) return;
+    const q = new URLSearchParams();
+    if (isAdmin() && filtroAsesorFac) q.set('asesora', filtroAsesorFac);
+    const mes = window.Periodo?.valor();
+    if (mes) q.set('mes', mes);
+    const ruta = '/api/facturas/por-facturar' + (q.size ? '?' + q : '');
+    if (porFacturarEnCurso?.kpi === kpi && porFacturarEnCurso.ruta === ruta) return;
+    porFacturarEnCurso = { kpi, ruta };
+    const solicitud = ++porFacturarSolicitud;
+    const vigente = () => solicitud === porFacturarSolicitud && currentView === 'billing' && $('fxPorFacturar') === kpi;
+    try {
+      const d = await api(ruta);
+      if (!vigente()) return;
+      const monto = usd(d.total), detalle = `${d.labels} etiqueta(s) con monto acordado sin facturar`;
+      if (kpi.querySelector('b').textContent !== monto) kpi.querySelector('b').textContent = monto;
+      if (kpi.querySelector('small').textContent !== detalle) kpi.querySelector('small').textContent = detalle;
+    } catch (_) {
+      if (!vigente()) return;
+      kpi.querySelector('b').textContent = '—';
+      kpi.querySelector('small').textContent = 'No se pudo actualizar. Se reintentará.';
+    } finally {
+      if (solicitud === porFacturarSolicitud) porFacturarEnCurso = null;
+    }
+  }
+
+  // También recoge cambios hechos en otra sesión. No consulta si la vista no está visible.
+  window.setInterval(refrescarPorFacturar, 15000);
+  document.addEventListener('visibilitychange', refrescarPorFacturar);
+  window.addEventListener('focus', refrescarPorFacturar);
+
   async function mostrarFacturacion() {
     page().innerHTML = cargando('Facturación');
     try { facturas = await api('/api/facturas'); } catch (e) { if (alCambiar('billing')) page().innerHTML = fallo('Facturación', e); return; }
@@ -89,6 +124,7 @@
       <div class="page-head"><div><h1>Facturación</h1><p>${isAdmin() ? (filtroAsesorFac ? `Facturas de ${esc(userName(filtroAsesorFac))}.` : 'Facturas de servicios de flete, pagos y saldos por cliente.') : 'Facturas de tus clientes (solo lectura).'}</p>${selPeriodo}</div>
         <div class="row">${isAdmin() ? '<button class="btn btn-primary" id="fxNueva">Nueva factura</button>' : ''}</div></div>
       <div class="fx-kpis">
+        <div class="fx-kpi" id="fxPorFacturar" aria-live="polite"><span>Por facturar</span><b>—</b><small>Consultando etiquetas…</small></div>
         <div class="fx-kpi"><span>Facturado</span><b>${usd(sum('total'))}</b><small>${vigentes.length} factura(s) vigentes</small></div>
         <div class="fx-kpi"><span>Cobrado</span><b>${usd(sum('paid'))}</b></div>
         <div class="fx-kpi"><span>Por cobrar</span><b>${usd(r2(sum('total') - sum('paid')))}</b></div>
@@ -101,6 +137,7 @@
       </div>
       <div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Factura</th><th>Fecha</th><th>Cliente</th><th>Asesor</th><th class="fx-num">Total</th><th class="fx-num">Pagado</th><th class="fx-num">Saldo</th><th>Estado</th><th></th></tr></thead><tbody id="fxFilas"></tbody></table></div></div>`;
     pintarFacturas();
+    refrescarPorFacturar();
     $('fxBuscar').oninput = (e) => { filtroTexto = e.target.value; pintarFacturas(); };
     $('fxEstado').onchange = (e) => { filtroEstado = e.target.value; pintarFacturas(); };
     $('fxAsesor')?.addEventListener('change', (e) => { filtroAsesorFac = e.target.value; mostrarFacturacion(); });
