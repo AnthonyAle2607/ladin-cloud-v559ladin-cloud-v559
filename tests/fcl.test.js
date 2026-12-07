@@ -21,7 +21,7 @@ before(async()=>{
  await pool.query(`CREATE TABLE usuarios(id SERIAL PRIMARY KEY,nombre TEXT,email TEXT,rol TEXT,activo BOOLEAN DEFAULT TRUE,codigo_asesora TEXT);
  CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id));
  CREATE TABLE contenedores(id SERIAL PRIMARY KEY,numero TEXT,fecha_estimada DATE,fecha_llegada DATE);
- CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,numero TEXT,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),costo_cliente_usd NUMERIC(12,2),cbm_real_china NUMERIC(12,3),cbm_packing_list NUMERIC(12,3),fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
  INSERT INTO usuarios(nombre,rol,codigo_asesora) VALUES('Admin','admin',NULL),('Asesora Uno','asesora','ASE-001'),('Asesora Dos','asesora','ASE-002'),('Operaciones','operaciones',NULL),('Almacén','almacen',NULL);
  INSERT INTO clientes(nombre,apellido,codigo_cliente,telefono,asesora_id) VALUES('Cliente','Prueba','CCCN-G-0001','04140000000',2);
  INSERT INTO contenedores(numero,fecha_estimada) VALUES('FCL-TEST','2027-01-10');`);
@@ -114,6 +114,33 @@ test('carrera entre anulación y pago nunca paga comisión de factura anulada',a
  await Promise.all([req('/facturas/'+f.id+'/anular',1,'POST'),req('/comisiones/pagar',1,'POST',{ids:[c.id]})]);
  const row=(await pool.query('SELECT f.estado AS factura,c.estado AS comision FROM facturas f JOIN comisiones c ON c.factura_id=f.id WHERE f.id=$1',[f.id])).rows[0];
  assert(row.factura==='anulada'?row.comision==='anulada':row.comision==='pagada');
+});
+test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar facturas', async () => {
+ const before = (await ok('/comisiones')).totals;
+ const { rows: [a,b] } = await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion)
+   VALUES('LCL-1',1,2,1000,'2026-12-04'),('LCL-2',1,3,400,'2026-12-04') RETURNING id`);
+ assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2&mes=2026-12'),{total:50,labels:1});
+ assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2',3),{total:20,labels:1});
+ assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0});
+ assert.deepEqual((await ok('/comisiones')).totals,before);
+ const items = [{description:'Primer flete',labelId:'l'+a.id,cbm:2,agreedAmount:1000,extra:100},
+   {description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
+ assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[items[0],items[0]]})).status,400);
+ const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items});
+ assert.equal(f.commission,70);
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0});
+ const report=await ok('/comisiones');
+ assert.equal(report.totals.pending,before.pending+70);
+ const rows=report.items.filter(c=>c.invoiceId===f.id);
+ assert.deepEqual(rows.map(c=>[c.advisorId,c.labelNumber,c.amount]),[['u3','LCL-2',20],['u2','LCL-1',50]]);
+ assert.deepEqual((await ok('/comisiones',3)).items.filter(c=>c.invoiceId===f.id).map(c=>c.invoiceTotal),[400]);
+ assert.equal((await ok('/facturas/'+f.id)).paid,0);
+ await ok('/facturas/'+f.id+'/anular',1,'POST');
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2});
+ const ref=await ok('/facturas',1,'POST',{clientId:'c1',items});
+ const issued=(await ok('/comisiones')).items.filter(c=>c.invoiceId===ref.id);
+ await ok('/comisiones/pagar',1,'POST',{ids:[issued.find(c=>c.advisorId==='u3').id]});
+ assert.equal((await req('/facturas/'+ref.id+'/anular',1,'POST')).status,409);
 });
 test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
  const {chromium}=require('playwright'),browser=await chromium.launch({channel:process.env.TEST_BROWSER_CHANNEL||'msedge',headless:true});
