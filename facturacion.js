@@ -17,7 +17,12 @@ const fcl = require('./fcl');
 
 const TASA_LCL = 5;
 const REGLA_LCL = 'lcl_etiqueta';
-const comisionLcl = (flete) => r2(r2(flete) * TASA_LCL / 100);
+// La misma base monetaria, redondeada por etiqueta, alimenta las tres vistas y la factura.
+const FLETE_ETIQUETA_SQL = 'ROUND(e.cbm_real_china * e.tarifa_lcl_usd_cbm, 2)';
+const RECEPCION_FACTURABLE_SQL = `e.cbm_real_china > 0 AND e.tarifa_lcl_usd_cbm > 0 AND ${FLETE_ETIQUETA_SQL} > 0`;
+const NO_FACTURADA_SQL = `NOT EXISTS (SELECT 1 FROM factura_items i JOIN facturas f ON f.id=i.factura_id
+  WHERE i.etiqueta_id=e.id AND f.estado<>'anulada')`;
+const comisionLcl = (flete) => Math.round(Math.round(flete * 100) * TASA_LCL / 100) / 100;
 const TARIFA_MARITIMA = 660; // USD por CBM, igual que el cotizador de la web
 const REGLAS = {
   porcentaje_total: 'Porcentaje sobre el total de la factura',
@@ -68,7 +73,7 @@ function numeroWhatsapp(telefono) {
 const diasEntre = (desde, hasta) => Math.floor((Date.UTC(+hasta.slice(0, 4), +hasta.slice(5, 7) - 1, +hasta.slice(8, 10)) - Date.UTC(+desde.slice(0, 4), +desde.slice(5, 7) - 1, +desde.slice(8, 10))) / 86400000);
 
 /** Monto de una línea: flete marítimo + traslado terrestre + extra de despacho. */
-/** Monto de una línea: el monto acordado con el cliente (si la etiqueta lo tiene) o CBM × tarifa, más terrestre y extra. */
+/** Para líneas manuales: monto acordado o CBM × tarifa, más terrestre y extra. */
 function montoLinea({ cbm, tarifaMaritima, volumenTerrestre, tarifaTerrestre, extra, montoAcordado = null }) {
   const flete = montoAcordado != null ? montoAcordado : cbm * tarifaMaritima;
   return r2(flete + volumenTerrestre * tarifaTerrestre + extra);
@@ -102,6 +107,7 @@ async function reglaDe(db, asesoraId) {
 /* ---------- esquema ---------- */
 
 async function ensureSchema(db) {
+  await db.query('ALTER TABLE etiquetas ADD COLUMN IF NOT EXISTS tarifa_lcl_usd_cbm NUMERIC(10,2) CHECK (tarifa_lcl_usd_cbm > 0 AND tarifa_lcl_usd_cbm < 10000000)');
   await db.query(`CREATE TABLE IF NOT EXISTS facturas (
     id SERIAL PRIMARY KEY, codigo VARCHAR(40) UNIQUE,
     cliente_id INTEGER NOT NULL REFERENCES clientes(id) ON DELETE RESTRICT,
@@ -197,33 +203,33 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     return { f };
   }
 
-  /** Valida y normaliza las líneas que manda el cliente. Devuelve { items } o { error }. */
-  async function validarItems(entrada, clienteId) {
-    if (!Array.isArray(entrada) || !entrada.length) return { error: 'Agrega al menos una línea' };
-    if (entrada.length > 100) return { error: 'Máximo 100 líneas por factura' };
+  /** Valida líneas libres y toma las cifras LCL de las etiquetas ya bloqueadas. */
+  function validarItems(entrada, recepciones) {
     const items = [];
     for (const [n, l] of entrada.entries()) {
+      const etiquetaId = l?.labelId ? intId(l.labelId) : null;
+      const recibida = recepciones.get(etiquetaId);
       const descripcion = texto(l?.description, 250);
-      const cbm = num(l?.cbm), cajas = l?.boxes === '' || l?.boxes == null ? 0 : Math.trunc(num(l.boxes));
+      const cbm = recibida ? Number(recibida.cbm_real_china) : num(l?.cbm);
+      const cajas = recibida ? Number(recibida.cajas_en_china ?? recibida.cajas_secundaria ?? 0)
+        : l?.boxes === '' || l?.boxes == null ? 0 : Math.trunc(num(l.boxes));
       const peso = l?.weight === '' || l?.weight == null ? 0 : num(l.weight);
-      const tarifaMaritima = l?.seaRate === '' || l?.seaRate == null ? TARIFA_MARITIMA : num(l.seaRate);
+      const tarifaMaritima = recibida ? Number(recibida.tarifa_lcl_usd_cbm)
+        : l?.seaRate === '' || l?.seaRate == null ? TARIFA_MARITIMA : num(l.seaRate);
       const volumenTerrestre = l?.landVolume === '' || l?.landVolume == null ? 0 : num(l.landVolume);
       const tarifaTerrestre = l?.landRate === '' || l?.landRate == null ? 0 : num(l.landRate);
       const extra = l?.extra === '' || l?.extra == null ? 0 : num(l.extra);
       if (!descripcion) return { error: `Línea ${n + 1}: falta la descripción` };
       const campos = { cbm, cajas, peso, tarifaMaritima, volumenTerrestre, tarifaTerrestre, extra };
       if (Object.values(campos).some((v) => !Number.isFinite(v) || v < 0)) return { error: `Línea ${n + 1}: los números deben ser válidos y no negativos` };
-      // Monto acordado con el cliente (viene de la etiqueta); si está, reemplaza CBM × tarifa.
-      const montoAcordado = l?.agreedAmount === '' || l?.agreedAmount == null ? null : num(l.agreedAmount);
-      if (montoAcordado != null && (!Number.isFinite(montoAcordado) || montoAcordado < 0)) return { error: `Línea ${n + 1}: el monto acordado debe ser un número no negativo` };
-      if (cbm === 0 && extra === 0 && !(montoAcordado > 0)) return { error: `Línea ${n + 1}: indica el CBM, un monto acordado o un extra` };
-      let etiquetaId = null;
-      if (l?.labelId) {
-        etiquetaId = intId(l.labelId);
-        const e = (await db.query('SELECT id FROM etiquetas WHERE id=$1 AND cliente_id=$2', [etiquetaId, clienteId])).rows[0];
-        if (!e) return { error: `Línea ${n + 1}: la etiqueta no pertenece a este cliente` };
-      }
-      items.push({ etiquetaId, descripcion, cajas, cbm: r3(cbm), peso: r2(peso), tarifaMaritima: r2(tarifaMaritima), volumenTerrestre: r3(volumenTerrestre), tarifaTerrestre: r2(tarifaTerrestre), extra: r2(extra), montoAcordado: montoAcordado != null ? r2(montoAcordado) : null, monto: montoLinea({ cbm: r3(cbm), tarifaMaritima: r2(tarifaMaritima), volumenTerrestre: r3(volumenTerrestre), tarifaTerrestre: r2(tarifaTerrestre), extra: r2(extra), montoAcordado: montoAcordado != null ? r2(montoAcordado) : null }) });
+      // Solo las líneas libres conservan el monto manual. En LCL nunca sustituye al flete recibido.
+      const montoAcordado = recibida || l?.agreedAmount === '' || l?.agreedAmount == null ? null : num(l.agreedAmount);
+      if (montoAcordado != null && (!Number.isFinite(montoAcordado) || montoAcordado < 0)) return { error: `Línea ${n + 1}: el monto manual debe ser un número no negativo` };
+      if (!recibida && cbm === 0 && extra === 0 && !(montoAcordado > 0)) return { error: `Línea ${n + 1}: indica el CBM, un monto manual o un extra` };
+
+      const fleteRecibido = recibida ? Number(recibida.flete) : null;
+      const item = { etiquetaId, descripcion, cajas, cbm: r3(cbm), peso: r2(peso), tarifaMaritima: r2(tarifaMaritima), volumenTerrestre: r3(volumenTerrestre), tarifaTerrestre: r2(tarifaTerrestre), extra: r2(extra), montoAcordado: montoAcordado != null ? r2(montoAcordado) : null, fleteRecibido };
+      items.push({ ...item, monto: montoLinea({ ...item, montoAcordado: fleteRecibido ?? item.montoAcordado }) });
     }
     return { items };
   }
@@ -240,11 +246,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
 
   function etiquetasPorFacturar(req) {
     const params = [];
-    const filtros = [
-      'e.costo_cliente_usd > 0',
-      `NOT EXISTS (SELECT 1 FROM factura_items i JOIN facturas f ON f.id=i.factura_id
-        WHERE i.etiqueta_id=e.id AND f.estado<>'anulada')`,
-    ];
+    const filtros = [RECEPCION_FACTURABLE_SQL, NO_FACTURADA_SQL];
     const asesora = req.user.rol === 'admin' ? intId(req.query.asesora) : req.user.id;
     if (asesora) {
       params.push(asesora);
@@ -263,7 +265,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   app.get('/api/facturas/por-facturar', auth, async (req, res) => {
     try {
       const { params, origen } = etiquetasPorFacturar(req);
-      const { rows: [r] } = await db.query(`SELECT COUNT(*) AS cantidad, COALESCE(SUM(e.costo_cliente_usd),0) AS total
+      const { rows: [r] } = await db.query(`SELECT COUNT(*) AS cantidad, COALESCE(SUM(${FLETE_ETIQUETA_SQL}),0) AS total
         ${origen}`, params);
       res.json({ total: Number(r.total), labels: Number(r.cantidad) });
     } catch (e) {
@@ -276,15 +278,15 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   app.get('/api/facturas/pendientes/:clienteId', auth, soloAdmin, async (req, res) => {
     try {
       const clienteId = intId(req.params.clienteId);
-      const sql = (extra) => `SELECT e.id,e.numero,e.tipo_mercancia,e.cajas_packing_list,e.cajas_en_china,e.cbm_packing_list,e.cbm_real_china${extra} FROM etiquetas e
-         WHERE e.cliente_id=$1 AND e.id NOT IN (SELECT fi.etiqueta_id FROM factura_items fi JOIN facturas f ON f.id=fi.factura_id WHERE f.estado<>'anulada' AND fi.etiqueta_id IS NOT NULL)
-         ORDER BY e.id`;
-      const r = await db.query(sql(',e.costo_cliente_usd'), [clienteId]).catch(() => db.query(sql(''), [clienteId]));
+      const r = await db.query(`SELECT e.id,e.numero,e.tipo_mercancia,e.cajas_en_china,
+          CASE WHEN e.etiqueta_padre_id IS NOT NULL THEN e.cajas_packing_list END AS cajas_secundaria,
+          e.cbm_real_china,e.tarifa_lcl_usd_cbm,${FLETE_ETIQUETA_SQL} AS flete
+        FROM etiquetas e WHERE e.cliente_id=$1 AND ${RECEPCION_FACTURABLE_SQL} AND ${NO_FACTURADA_SQL}
+        ORDER BY e.id`, [clienteId]);
       res.json(r.rows.map((e) => ({
         labelId: `l${e.id}`, number: e.numero, description: e.tipo_mercancia || e.numero,
-        boxes: Number(e.cajas_en_china ?? e.cajas_packing_list ?? 0), cbm: Number(e.cbm_real_china ?? e.cbm_packing_list ?? 0), seaRate: TARIFA_MARITIMA,
-        // Costo que la asesora acordó con el cliente al crear la etiqueta: llena la factura y, de ahí, la comisión.
-        agreedAmount: e.costo_cliente_usd != null ? Number(e.costo_cliente_usd) : null,
+        boxes: Number(e.cajas_en_china ?? e.cajas_secundaria ?? 0), cbm: Number(e.cbm_real_china),
+        seaRate: Number(e.tarifa_lcl_usd_cbm), freight: Number(e.flete),
       })));
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron cargar las etiquetas' }); }
   });
@@ -307,30 +309,47 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       const cliente = clienteId ? (await db.query('SELECT id,asesora_id,codigo_cliente,nombre FROM clientes WHERE id=$1', [clienteId])).rows[0] : null;
       if (!cliente) return res.status(400).json({ error: 'Elige un cliente válido' });
       const fechaFactura = fecha(b.date) || new Date().toISOString().slice(0, 10);
-      const { items, error } = await validarItems(b.items, clienteId);
-      if (error) return res.status(400).json({ error });
-      const total = r2(items.reduce((s, i) => s + i.monto, 0));
-      const yaFacturadas = items.map((i) => i.etiquetaId).filter(Boolean);
-      const ids = [...new Set(yaFacturadas)].sort((a, b) => a - b);
-      if (ids.length !== yaFacturadas.length) return res.status(400).json({ error: 'Cada etiqueta solo puede aparecer una vez en la factura' });
+      if (!Array.isArray(b.items) || !b.items.length || b.items.length > 100) {
+        return res.status(400).json({ error: 'Agrega entre 1 y 100 líneas por factura' });
+      }
+      const vinculadas = b.items.filter((i) => i?.labelId);
+      const ids = [...new Set(vinculadas.map((i) => intId(i.labelId)))].sort((a, b) => a - b);
+      if (ids.some((id) => !id)) return res.status(400).json({ error: 'Etiqueta no válida' });
+      if (ids.length !== vinculadas.length) return res.status(400).json({ error: 'Cada etiqueta solo puede aparecer una vez en la factura' });
 
       tx = await db.connect();
       await tx.query('BEGIN');
-      // Carrera de doble facturación: se bloquean las etiquetas (fila) y se vuelve a comprobar ya dentro de la transacción.
-      for (const eid of ids) await tx.query('UPDATE etiquetas SET fecha_actualizacion=fecha_actualizacion WHERE id=$1', [eid]);
+      const recepciones = new Map(), responsables = new Map();
+      const rechazar = async (codigo, mensaje) => {
+        await tx.query('ROLLBACK');
+        return res.status(codigo).json({ error: mensaje });
+      };
+      // Bloquea en orden estable. La contabilidad no usa el CBM, tarifa ni monto que trae el navegador.
       for (const eid of ids) {
+        await tx.query('UPDATE etiquetas SET fecha_actualizacion=fecha_actualizacion WHERE id=$1 AND cliente_id=$2', [eid, clienteId]);
+        const e = (await tx.query(`SELECT e.id,e.numero,e.asesora_id,e.cbm_real_china,e.tarifa_lcl_usd_cbm,e.cajas_en_china,
+            CASE WHEN e.etiqueta_padre_id IS NOT NULL THEN e.cajas_packing_list END AS cajas_secundaria,
+            ${FLETE_ETIQUETA_SQL} AS flete FROM etiquetas e WHERE e.id=$1 AND e.cliente_id=$2`, [eid, clienteId])).rows[0];
+        if (!e) return await rechazar(400, 'Una etiqueta no pertenece a este cliente');
         const dup = (await tx.query("SELECT f.codigo FROM factura_items fi JOIN facturas f ON f.id=fi.factura_id WHERE fi.etiqueta_id=$1 AND f.estado<>'anulada'", [eid])).rows[0];
-        if (dup) { await tx.query('ROLLBACK'); return res.status(409).json({ error: `Una etiqueta de este pedido ya está en la factura ${dup.codigo}` }); }
-      }
-      const responsables = new Map();
-      if (ids.length) {
-        const { rows } = await tx.query('SELECT id,asesora_id FROM etiquetas WHERE id = ANY($1::int[]) AND cliente_id=$2', [ids, clienteId]);
-        if (rows.length !== ids.length) {
-          await tx.query('ROLLBACK');
-          return res.status(409).json({ error: 'Cambió la asignación de una etiqueta. Vuelve a abrir la factura.' });
+        if (dup) return await rechazar(409, `Una etiqueta de este pedido ya está en la factura ${dup.codigo}`);
+        if (!(Number(e.cbm_real_china) > 0 && Number(e.tarifa_lcl_usd_cbm) > 0 && Number(e.flete) > 0)) {
+          return await rechazar(409, `La etiqueta ${e.numero} necesita CBM real recibido y una tarifa por CBM para poder facturarse`);
         }
-        for (const e of rows) responsables.set(Number(e.id), e.asesora_id || cliente.asesora_id || null);
+        recepciones.set(eid, e);
+        responsables.set(eid, e.asesora_id || cliente.asesora_id || null);
       }
+      // Evita emitir por valores distintos a los que el operador revisó en pantalla.
+      for (const l of vinculadas) {
+        const e = recepciones.get(intId(l.labelId));
+        if ((l.cbm !== undefined && num(l.cbm) !== Number(e.cbm_real_china))
+          || (l.seaRate !== undefined && num(l.seaRate) !== Number(e.tarifa_lcl_usd_cbm))) {
+          return await rechazar(409, `Cambió el volumen o la tarifa de ${e.numero}. Vuelve a cargar las etiquetas antes de emitir.`);
+        }
+      }
+      const { items, error } = validarItems(b.items, recepciones);
+      if (error) return await rechazar(400, error);
+      const total = r2(items.reduce((s, i) => s + i.monto, 0));
       const asesores = new Set([...responsables.values()].filter(Boolean));
       const asesoraId = (asesores.size === 1 ? [...asesores][0] : cliente.asesora_id) || null;
       // Las facturas manuales sin etiquetas y las operaciones FCL mantienen su flujo anterior.
@@ -353,7 +372,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
            VALUES(${linea.map((_, idx) => '$' + (idx + 1)).join(',')}) RETURNING id`, linea);
         const responsable = responsables.get(i.etiquetaId);
         if (responsable) {
-          const base = i.montoAcordado ?? r2(i.cbm * i.tarifaMaritima);
+          const base = i.fleteRecibido;
           const monto = comisionLcl(base);
           await tx.query('INSERT INTO comisiones(factura_id,factura_item_id,asesora_id,cliente_id,base,regla,tasa,monto) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
             [id, detalle.id, responsable, clienteId, base, REGLA_LCL, TASA_LCL, monto]);
@@ -557,13 +576,13 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     try {
       const { params, origen } = etiquetasPorFacturar(req);
       const admin = req.user.rol === 'admin';
-      const { rows } = await db.query(`SELECT e.costo_cliente_usd, COALESCE(e.asesora_id,c.asesora_id) AS asesora_id
+      const { rows } = await db.query(`SELECT ${FLETE_ETIQUETA_SQL} AS flete, COALESCE(e.asesora_id,c.asesora_id) AS asesora_id
         ${admin ? ", (SELECT u.nombre FROM usuarios u WHERE u.id=COALESCE(e.asesora_id,c.asesora_id)) AS asesora_nombre" : ""}
         ${origen} AND COALESCE(e.asesora_id,c.asesora_id) IS NOT NULL`, params);
       let totalCentavos = 0, labels = 0;
       const porAsesor = new Map();
       for (const e of rows) {
-        const centavos = Math.round(comisionLcl(Number(e.costo_cliente_usd)) * 100);
+        const centavos = Math.round(comisionLcl(Number(e.flete)) * 100);
         if (centavos <= 0) continue;
         totalCentavos += centavos;
         labels++;

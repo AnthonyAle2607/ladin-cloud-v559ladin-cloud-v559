@@ -182,6 +182,7 @@ function labelOut(r, family = {}) {
     advisorId: r.asesora_id ? pref('u', r.asesora_id) : '',
     // Costo total en USD acordado con el cliente al crear la etiqueta (llena la factura y la comisión).
     clientCost: r.costo_cliente_usd == null ? '' : Number(r.costo_cliente_usd),
+    seaRateLcl: r.tarifa_lcl_usd_cbm == null ? '' : Number(r.tarifa_lcl_usd_cbm),
     // Área: estado de Venezuela al que va el envío (casilla 区域 de la etiqueta PNG).
     destinationState: r.area_destino || '',
     containerId: r.contenedor_id ? pref('co', r.contenedor_id) : '',
@@ -912,6 +913,15 @@ function costoCliente(v) {
   return Number.isFinite(n) && n >= 0 && n < 10000000 ? Math.round(n * 100) / 100 : undefined;
 }
 
+/** Positiva, con dos decimales como máximo; null indica que aún no se acordó. */
+function tarifaLclEtiqueta(v) {
+  if (v === '' || v == null) return null;
+  const texto = String(v).trim().replace(',', '.');
+  if (!/^\d+(?:\.\d{1,2})?$/.test(texto)) return undefined;
+  const n = Number(texto);
+  return n > 0 && n < 10000000 ? n : undefined;
+}
+
 /** Guarda el costo acordado. Sin la migración 20261113000000 la columna no existe: la etiqueta se guarda igual. */
 /** Guarda el área (estado de destino). Sin la migración 20261118000000 la columna no existe: la etiqueta se guarda igual. */
 async function fijarAreaEtiqueta(fila, estado) {
@@ -978,6 +988,8 @@ app.post('/api/etiquetas', auth, async (req, res) => {
     if (b.destinationState !== undefined && !estadoValido(b.destinationState)) return res.status(400).json({ error: 'Selecciona un estado de destino válido para el shipping mark' });
     // El número de la etiqueta principal lo asigna el sistema (correlativo); el de la subetiqueta sale de la principal.
     if (!clientId) return res.status(400).json({ error: 'El cliente es obligatorio' });
+    const tarifaLcl = tarifaLclEtiqueta(b.seaRateLcl);
+    if (tarifaLcl === undefined) return res.status(400).json({ error: 'La tarifa LCL debe ser mayor que cero y tener hasta dos decimales' });
     const costo = costoCliente(b.clientCost);
     if (costo === undefined) return res.status(400).json({ error: 'El costo acordado con el cliente debe ser un número en dólares, 0 o mayor' });
 
@@ -1036,9 +1048,9 @@ app.post('/api/etiquetas', auth, async (req, res) => {
     for (let intento = 0; ; intento++) {
       try {
         r = await db.query(
-          `INSERT INTO etiquetas(numero,cliente_id,contenedor_id,estado,observaciones,tipo_mercancia,cajas_packing_list,cajas_en_china,cajas_recibidas_venezuela,cbm_packing_list,cbm_real_china,familia_codigo,etiqueta_padre_id,tiene_subetiquetas,fecha_llegada_china,fecha_salida_china)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULLIF($15,'')::date,NULLIF($16,'')::date) RETURNING *`,
-          [labelNumber, clientId, containerId, status, b.notes || null, b.cargoType || null, boxesPacking, boxesChina, null, cbmPacking, cbmChina, familyCode, parentId, hasSubs, cleanDate(b.arrivalChina) || '', null]
+          `INSERT INTO etiquetas(numero,cliente_id,contenedor_id,estado,observaciones,tipo_mercancia,cajas_packing_list,cajas_en_china,cajas_recibidas_venezuela,cbm_packing_list,cbm_real_china,familia_codigo,etiqueta_padre_id,tiene_subetiquetas,fecha_llegada_china,fecha_salida_china,tarifa_lcl_usd_cbm)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULLIF($15,'')::date,NULLIF($16,'')::date,$17) RETURNING *`,
+          [labelNumber, clientId, containerId, status, b.notes || null, b.cargoType || null, boxesPacking, boxesChina, null, cbmPacking, cbmChina, familyCode, parentId, hasSubs, cleanDate(b.arrivalChina) || '', null, tarifaLcl]
         );
         break;
       } catch (e) {
@@ -1073,6 +1085,8 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
 
     const b = req.body || {}, clientId = intId(b.clientId), containerId = b.containerId ? intId(b.containerId) : null, parentId = b.parentLabelId ? intId(b.parentLabelId) : null;
     if (b.destinationState !== undefined && !estadoValido(b.destinationState)) return res.status(400).json({ error: 'Selecciona un estado de destino válido para el shipping mark' });
+    const tarifaLcl = b.seaRateLcl === undefined ? old.tarifa_lcl_usd_cbm : tarifaLclEtiqueta(b.seaRateLcl);
+    if (tarifaLcl === undefined) return res.status(400).json({ error: 'La tarifa LCL debe ser mayor que cero y tener hasta dos decimales' });
     let labelNumber = String(b.number || old.numero).trim(), familyCode = old.familia_codigo || null, hasSubs = !!b.hasSubLabels;
     let boxesPacking = b.boxesPacking === '' || b.boxesPacking == null ? null : intVal(b.boxesPacking),
         boxesChina = b.boxesChina === '' || b.boxesChina == null ? null : intVal(b.boxesChina),
@@ -1081,8 +1095,8 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
 
     const status = b.status === 'done' ? 'facturado' : (b.status || 'prep');
     const r = await db.query(
-      `UPDATE etiquetas SET numero=$1,cliente_id=$2,contenedor_id=$3,estado=$4,observaciones=$5,lista=$6,tipo_mercancia=$7,cajas_packing_list=$8,cajas_en_china=$9,cajas_recibidas_venezuela=NULL,cbm_packing_list=$10,cbm_real_china=$11,familia_codigo=$12,etiqueta_padre_id=$13,tiene_subetiquetas=$14,fecha_llegada_china=NULL,fecha_salida_china=NULL,fecha_actualizacion=CURRENT_TIMESTAMP WHERE id=$15 RETURNING *`,
-      [labelNumber, clientId, containerId, status, b.notes || null, !!b.ready, b.cargoType || null, boxesPacking, boxesChina, cbmPacking, cbmChina, familyCode, parentId, hasSubs, id]
+      `UPDATE etiquetas SET numero=$1,cliente_id=$2,contenedor_id=$3,estado=$4,observaciones=$5,lista=$6,tipo_mercancia=$7,cajas_packing_list=$8,cajas_en_china=$9,cajas_recibidas_venezuela=NULL,cbm_packing_list=$10,cbm_real_china=$11,familia_codigo=$12,etiqueta_padre_id=$13,tiene_subetiquetas=$14,fecha_llegada_china=NULL,fecha_salida_china=NULL,tarifa_lcl_usd_cbm=CASE WHEN $17 THEN $16 ELSE tarifa_lcl_usd_cbm END,fecha_actualizacion=CURRENT_TIMESTAMP WHERE id=$15 RETURNING *`,
+      [labelNumber, clientId, containerId, status, b.notes || null, !!b.ready, b.cargoType || null, boxesPacking, boxesChina, cbmPacking, cbmChina, familyCode, parentId, hasSubs, id, tarifaLcl, b.seaRateLcl !== undefined]
     );
 
     if (b.destinationState !== undefined) {

@@ -103,7 +103,7 @@
   }
 
   const refrescarPorFacturar = resumenEnVivo('billing', 'fxPorFacturar', '/api/facturas/por-facturar',
-    () => filtroAsesorFac, (d) => `${d.labels} etiqueta(s) con monto acordado sin facturar`);
+    () => filtroAsesorFac, (d) => `${d.labels} recepción(es) con CBM real y tarifa, aún sin facturar`);
   const refrescarComisionEstimada = resumenEnVivo('commissions', 'comEstimada', '/api/comisiones/estimadas',
     () => comFiltroAsesor, (d) => `${d.labels} etiqueta(s) con proyección. No es un saldo a pagar.`, (d) => actualizarComisionesPorAsesor?.(d));
 
@@ -203,7 +203,7 @@
         </div>
       </div>
       <div class="fx-box"><h3>3. Mercancía</h3>
-        <div id="fxPendientes" class="fx-muted">Elige un cliente para ver sus shipping marks sin facturar.</div>
+        <div id="fxPendientes" class="fx-muted">Elige un cliente para ver sus recepciones listas para facturar.</div>
         <div class="fx-scroll"><table class="fx-lines"><thead><tr><th>Descripción</th><th>Cajas</th><th>CBM</th><th>Peso kg</th><th>$/CBM</th><th title="Costo total acordado con el cliente. Si lo llenas, reemplaza CBM × $/CBM.">Acordado $</th><th>Vol. terrestre</th><th>$/CBM terr.</th><th>Extra $</th><th class="fx-num">Monto</th><th></th></tr></thead><tbody id="fxLineas"></tbody></table></div>
         <div class="row" style="margin-top:8px"><button class="btn btn-secondary btn-sm" id="fxAgregar" type="button">+ Línea manual</button></div>
         <div class="fx-total"><span>Total</span><b id="fxTotal">$0.00</b></div>
@@ -213,14 +213,14 @@
       '<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="fxEmitir">Emitir factura</button>');
     $('modalCancel').onclick = closeModal;
 
-    // Flete: el costo acordado con el cliente si lo hay; si no, CBM × $/CBM.
+    // Las etiquetas traen el flete de almacén del servidor. Las líneas manuales conservan sus opciones.
     const acordado = (l) => l.agreedAmount !== '' && l.agreedAmount != null && Number.isFinite(Number(l.agreedAmount));
-    const monto = (l) => r2((acordado(l) ? num(l.agreedAmount) : num(l.cbm) * num(l.seaRate)) + num(l.landVolume) * num(l.landRate) + num(l.extra));
+    const monto = (l) => r2((l.labelId ? num(l.freight) : acordado(l) ? num(l.agreedAmount) : num(l.cbm) * num(l.seaRate)) + num(l.landVolume) * num(l.landRate) + num(l.extra));
     const total = () => r2(lineas.reduce((s, l) => s + monto(l), 0));
 
     function pintarLineas() {
       $('fxLineas').innerHTML = lineas.map((l, i) => {
-        const inp = (k, cls = '', tipo = 'number') => `<td><input class="${cls}" data-i="${i}" data-k="${k}" type="${tipo}" ${tipo === 'number' ? 'min="0" step="any"' : 'maxlength="250"'} value="${esc(l[k] ?? '')}"></td>`;
+        const inp = (k, cls = '', tipo = 'number') => `<td><input class="${cls}" data-i="${i}" data-k="${k}" ${l.labelId && ['boxes', 'cbm', 'seaRate', 'agreedAmount'].includes(k) ? 'readonly' : ''} type="${tipo}" ${tipo === 'number' ? 'min="0" step="any"' : 'maxlength="250"'} value="${esc(l[k] ?? '')}"></td>`;
         return `<tr>${inp('description', 'fx-desc', 'text')}${inp('boxes')}${inp('cbm')}${inp('weight')}${inp('seaRate')}${inp('agreedAmount')}${inp('landVolume')}${inp('landRate')}${inp('extra')}<td class="fx-monto" id="fxM${i}">${usd(monto(l))}</td><td><button class="btn btn-secondary btn-sm" data-quitar="${i}" type="button" aria-label="Quitar línea">×</button></td></tr>`;
       }).join('') || '<tr><td colspan="11"><div class="empty compact">Agrega shipping marks pendientes o una línea manual.</div></td></tr>';
       $('fxTotal').textContent = usd(total());
@@ -235,11 +235,11 @@
     function pintarPendientes() {
       const usadas = new Set(lineas.map((l) => l.labelId).filter(Boolean));
       $('fxPendientes').innerHTML = pendientes.length
-        ? `<div class="fx-muted">Shipping marks sin facturar (toca para agregar):</div><div class="fx-chips">${pendientes.map((p) => `<button type="button" class="fx-chip" data-add="${esc(p.labelId)}" ${usadas.has(p.labelId) ? 'disabled' : ''}>${esc(p.number)} · ${esc(p.description)} · ${p.cbm} CBM${p.agreedAmount != null ? ` · acordado ${usd(p.agreedAmount)}` : ''}</button>`).join('')}</div>`
-        : 'Este cliente no tiene shipping marks pendientes de facturar.';
+        ? `<div class="fx-muted">Recepciones listas para facturar (toca para agregar):</div><div class="fx-chips">${pendientes.map((p) => `<button type="button" class="fx-chip" data-add="${esc(p.labelId)}" ${usadas.has(p.labelId) ? 'disabled' : ''}>${esc(p.number)} · ${esc(p.description)} · ${p.cbm} CBM reales · ${usd(p.seaRate)}/CBM</button>`).join('')}</div>`
+        : 'No hay recepciones sin facturar con CBM real y tarifa por etiqueta.';
       document.querySelectorAll('[data-add]').forEach((b) => (b.onclick = () => {
         const p = pendientes.find((x) => x.labelId === b.dataset.add);
-        if (p) lineas.push({ labelId: p.labelId, description: p.description, boxes: p.boxes, cbm: p.cbm, weight: '', seaRate: p.seaRate, agreedAmount: p.agreedAmount ?? '', landVolume: '', landRate: '', extra: '' });
+        if (p) lineas.push({ labelId: p.labelId, description: p.description, boxes: p.boxes, cbm: p.cbm, weight: '', seaRate: p.seaRate, freight: p.freight, agreedAmount: '', landVolume: '', landRate: '', extra: '' });
         pintarLineas(); pintarPendientes();
       }));
     }
@@ -249,7 +249,7 @@
       lineas = []; pendientes = []; pintarLineas();
       const c = clientes.find((x) => x.id === e.target.value);
       if (c && !$('fxDireccion').value) $('fxDireccion').value = c.state || '';
-      if (!e.target.value) { $('fxPendientes').textContent = 'Elige un cliente para ver sus shipping marks sin facturar.'; return; }
+      if (!e.target.value) { $('fxPendientes').textContent = 'Elige un cliente para ver sus recepciones listas para facturar.'; return; }
       try { pendientes = await api(`/api/facturas/pendientes/${encodeURIComponent(e.target.value)}`); } catch (err) { aviso(err.message); }
       pintarPendientes();
     };
@@ -434,7 +434,7 @@
     const asesoras = db.users.filter((u) => u.role === 'asesora' && u.active);
 
     const kpis = `<div class="fx-kpis">
-      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="LCL: 5% del flete acordado por etiqueta sin factura. No incluye extras ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
+      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="LCL: 5% del CBM real recibido × tarifa por etiqueta sin factura. No incluye extras ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
       <div class="fx-kpi"><span>Generadas</span><b>${usd(t.generated)}</b></div>
       <div class="fx-kpi"><span>Pendientes de pago</span><b>${usd(t.pending)}</b></div>
       <div class="fx-kpi"><span>Pagadas</span><b>${usd(t.paid)}</b></div></div>`;
@@ -461,13 +461,13 @@
         || '<tr><td colspan="6"><div class="empty compact">No hay asesores con este filtro.</div></td></tr>';
     }
     const porAsesor = admin ? `<div class="card section"><h3 style="margin-top:0">Comisiones por asesor</h3>
-      <p class="fx-muted">La estimada LCL viene de etiquetas sin factura y no es pagadera. La generada aparece al facturar, aunque el cliente todavía no haya pagado.</p>
+      <p class="fx-muted">La estimada LCL usa el CBM real recibido y la tarifa de etiquetas sin factura; no es pagadera. La generada aparece al facturar, aunque el cliente todavía no haya pagado.</p>
       <div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Estimada LCL</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente de pago</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody id="comFilasAsesor">${filasPorAsesor(null)}</tbody></table></div></div>` : '';
 
     const reglasHtml = admin ? (() => {
       const propias = new Map(reglas.advisors.map((r) => [r.advisorId, r]));
       return `<div class="fx-box"><h3>Reglas de comisión</h3>
-        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> hasta que configures una regla, las comisiones se generan en $0.00.</span> ' : ''}LCL: 5% del flete de cada etiqueta para su asesora, sin extras. Las reglas editables se usan para facturas manuales sin etiquetas y comisiones generales anteriores; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
+        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> hasta que configures una regla, las comisiones se generan en $0.00.</span> ' : ''}LCL: 5% del flete realmente recibido por etiqueta para su asesora, sin extras. Las reglas editables se usan para facturas manuales sin etiquetas y comisiones generales anteriores; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
         <div class="fx-rule-row"><span><b>Global:</b> ${esc(textoRegla(reglas.global.type, reglas.global.value, reglas.global.baseRate))}</span><button class="btn btn-secondary btn-sm" data-regla="">Cambiar</button></div>
         ${asesoras.map((u) => { const r = propias.get(u.id); return `<div class="fx-rule-row"><span>${esc(u.name)}${u.advisorCode ? ` <span class="code-pill">${esc(u.advisorCode)}</span>` : ''}: ${r ? esc(textoRegla(r.type, r.value, r.baseRate || reglas.global.baseRate)) : '<span class="fx-muted">usa la global</span>'}</span><button class="btn btn-secondary btn-sm" data-regla="${esc(u.id)}">${r ? 'Cambiar' : 'Regla propia'}</button></div>`; }).join('')}
         <div class="row" style="margin-top:10px"><button class="btn btn-secondary btn-sm" id="comRecalcular">Recalcular pendientes generales (no LCL ni FCL)</button></div></div>`;
@@ -845,9 +845,10 @@ Clave: ${claveMostrada}`).then(() => aviso('Copiado'), () => aviso('No se pudo c
         reservarNumero();
       }
     }
-    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mClientCost', 'Costo acordado con el cliente (USD)', etq?.clientCost ?? '', 'number', 'min="0" step="0.01" placeholder="Ej.: 1240"')}
+    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mSeaRateLcl', 'Tarifa LCL acordada (USD por CBM)', etq?.seaRateLcl ?? '', 'number', 'min="0.01" max="9999999.99" step="0.01" placeholder="Ej.: 660"')}
+        ${field('mClientCost', 'Total cotizado (USD, solo referencia)', etq?.clientCost ?? '', 'number', 'min="0" step="0.01" placeholder="Ej.: 1240"')}
         <div class="field"><label for="mArea">Destino del shipping mark</label><select id="mArea"><option value="">Selecciona el estado de destino</option></select></div></div>
-      <small class="fx-muted">El total que le diste al cliente por esta carga (llena la factura y la comisión) y el destino de este envío. Un cliente puede enviar a distintos estados.</small></div>`;
+      <small class="fx-muted">Solo se factura el CBM real recibido en almacén a esta tarifa. El total cotizado y el Packing List se conservan como referencia.</small></div>`;
     const asesora = $('fxAsesoraEtq');
     if (asesora) asesora.insertAdjacentHTML('afterend', html);
     else (cuerpo.querySelector('.modal-intro') || cuerpo).insertAdjacentHTML(cuerpo.querySelector('.modal-intro') ? 'afterend' : 'afterbegin', html);
