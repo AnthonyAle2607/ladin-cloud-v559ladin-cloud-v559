@@ -28,6 +28,8 @@ const importador = require('./importador');
 const documentos = require('./documentos');
 const webPublica = require('./web-publica');
 const tienda = require('./tienda');
+const rutas = require('./rutas');
+const fcl = require('./fcl');
 
 const execFileAsync = promisify(execFile);
 const UPLOAD_ROOT = path.join(__dirname, 'uploads', 'quejas');
@@ -462,6 +464,8 @@ async function ensureSchema() {
   await require('./encargos').ensureSchema(db);
   await require('./catalogo-china').ensureSchema(db); // migración 20261120000000
   await tienda.ensureSchema(db);
+  await rutas.ensureSchema(db);
+  await fcl.ensureSchema(db);
 }
 
 async function seed() {
@@ -514,6 +518,7 @@ async function auth(req, res, next) {
     const r = await db.query('SELECT * FROM usuarios WHERE id=$1 AND activo=TRUE', [payload.uid]);
     if (!r.rows.length) return res.status(401).json({ error: 'Usuario inactivo' });
     req.user = r.rows[0];
+    if (!rutas.accesoOperativo(req.user, req.method, req.originalUrl)) return res.status(403).json({ error: 'Tu rol solo tiene acceso a los módulos operativos habilitados' });
     next();
   } catch (e) {
     return res.status(401).json({ error: 'Sesión inválida' });
@@ -552,6 +557,7 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
 });
 
 async function getBootstrap(user) {
+  if (['operaciones','almacen'].includes(user.rol)) return { users: [userOut(user)], clients: [], labels: [], containers: [], history: [], reminders: [], complaints: [], teamNotes: [] };
   const usersQ = await db.query('SELECT id,nombre,email,rol,activo,codigo_asesora FROM usuarios ORDER BY nombre');
   const clientsQ = user.rol === 'admin'
     ? await db.query('SELECT c.*,u.codigo_asesora FROM clientes c LEFT JOIN usuarios u ON u.id=c.asesora_id ORDER BY c.id DESC')
@@ -912,7 +918,7 @@ async function fijarAreaEtiqueta(fila, estado) {
   try {
     await db.query('UPDATE etiquetas SET area_destino=$1 WHERE id=$2', [estado, fila.id]);
     fila.area_destino = estado;
-  } catch (e) { console.error('Área de la etiqueta no guardada (¿falta la migración 20261118000000?):', e.message); }
+  } catch (e) { if (e.code === '23514' && e.message.startsWith('Rutas:')) throw e; console.error('Área de la etiqueta no guardada (¿falta la migración 20261118000000?):', e.message); }
 }
 
 async function fijarCostoEtiqueta(fila, costo) {
@@ -969,6 +975,7 @@ app.delete('/api/etiquetas/reservar-numero', auth, async (req, res) => {
 app.post('/api/etiquetas', auth, async (req, res) => {
   try {
     const b = req.body || {}, clientId = intId(b.clientId), containerId = b.containerId ? intId(b.containerId) : null;
+    if (b.destinationState !== undefined && !estadoValido(b.destinationState)) return res.status(400).json({ error: 'Selecciona un estado de destino válido para el shipping mark' });
     // El número de la etiqueta principal lo asigna el sistema (correlativo); el de la subetiqueta sale de la principal.
     if (!clientId) return res.status(400).json({ error: 'El cliente es obligatorio' });
     const costo = costoCliente(b.clientCost);
@@ -1041,14 +1048,15 @@ app.post('/api/etiquetas', auth, async (req, res) => {
     }
     if (automatico) { try { await db.query('DELETE FROM reservas_etiqueta WHERE usuario_id=$1 OR numero=$2', [req.user.id, labelNumber]); } catch { /* sin la migración */ } }
     if (costo !== null) await fijarCostoEtiqueta(r.rows[0], costo);
-    // Área: el estado elegido; si no se eligió, el estado del cliente.
-    const area = estadoValido(b.destinationState) || estadoValido(c.rows[0].estado_venezuela);
+    // Destino propio del shipping mark; no se hereda del cliente.
+    const area = estadoValido(b.destinationState);
     if (area) await fijarAreaEtiqueta(r.rows[0], area);
 
     await fijarAsesoraEtiqueta(r.rows[0], c.rows[0].asesora_id);
     await logAction(req.user.id, `Etiqueta ${labelNumber} agregada`, 'etiquetas', r.rows[0].id, `Se creó la etiqueta ${labelNumber}.`);
     res.status(201).json(labelOut(r.rows[0]));
   } catch (e) {
+    if (e.code === '23514' && e.message.startsWith('Rutas:')) return res.status(409).json({ error: e.message });
     console.error(e);
     if (e.code === '23505') return res.status(409).json({ error: 'Esa etiqueta ya existe' });
     res.status(500).json({ error: 'No se pudo crear la etiqueta' });
@@ -1064,6 +1072,7 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
     if (req.user.rol !== 'admin' && old.cliente_asesora_id !== req.user.id) return res.status(403).json({ error: 'No tienes permiso' });
 
     const b = req.body || {}, clientId = intId(b.clientId), containerId = b.containerId ? intId(b.containerId) : null, parentId = b.parentLabelId ? intId(b.parentLabelId) : null;
+    if (b.destinationState !== undefined && !estadoValido(b.destinationState)) return res.status(400).json({ error: 'Selecciona un estado de destino válido para el shipping mark' });
     let labelNumber = String(b.number || old.numero).trim(), familyCode = old.familia_codigo || null, hasSubs = !!b.hasSubLabels;
     let boxesPacking = b.boxesPacking === '' || b.boxesPacking == null ? null : intVal(b.boxesPacking),
         boxesChina = b.boxesChina === '' || b.boxesChina == null ? null : intVal(b.boxesChina),
@@ -1095,6 +1104,7 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
     await appMovil.avisarCambioDeEstado(db, old, r.rows[0]); // avisa al cliente solo si cambió lo que ve en la app
     res.json(labelOut(r.rows[0]));
   } catch (e) {
+    if (e.code === '23514' && e.message.startsWith('Rutas:')) return res.status(409).json({ error: e.message });
     console.error(e);
     if (e.code === '23505') return res.status(409).json({ error: 'Esa etiqueta ya existe' });
     res.status(500).json({ error: 'No se pudo actualizar la etiqueta' });
@@ -1435,6 +1445,8 @@ require('./contactos').registrar(app, { db, auth, intId, logAction });
 facturacion.registrar(app, { db, auth, intId, logAction, JWT_SECRET });
 importador.registrar(app, { db, auth, intId, logAction });
 require('./usuarios').registrar(app, { db, auth, intId, logAction, userOut, getBootstrap });
+rutas.registrar(app, { db, auth });
+fcl.registrar(app, { db, auth });
 documentos.registrar(app, { db, auth, intId, logAction });
 
 /* ==========================================================================
@@ -1495,6 +1507,11 @@ if (process.env.VERCEL) {
   };
 } else seed()
   .then(() => {
+    if (db.isPostgres()) {
+      const checkRoutes = () => rutas.revisarVencimientos(db).catch(e => console.error('Alertas de rutas:', e.message));
+      checkRoutes();
+      setInterval(checkRoutes, 5 * 60 * 1000).unref();
+    }
     app.listen(PORT, '0.0.0.0', () => {
       const localIps = getLocalIpAddresses();
       console.log('====================================================');

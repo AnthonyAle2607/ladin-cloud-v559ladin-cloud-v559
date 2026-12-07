@@ -7,7 +7,7 @@
   'use strict';
 
   const CADA_MS = 20000;
-  const VISTAS_CON_FORMULARIO = ['quote']; // el cotizador perdería lo escrito al repintar
+  const VISTAS_CON_FORMULARIO = ['quote', 'routes', 'fcl']; // el cotizador perdería lo escrito al repintar
   let ocupado = false;
 
   const huella = (d) => JSON.stringify(d);

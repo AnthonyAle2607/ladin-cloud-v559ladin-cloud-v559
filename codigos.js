@@ -1,6 +1,6 @@
 /**
- * Código de cliente: [SEDE][ORIGEN]-[TIPO]-[CORRELATIVO], por ejemplo CCMI-G-0015.
- *   - Sede (2 letras): dónde se registró el cliente (CC Caracas, VL Valencia, MC Maracaibo, BQ Barquisimeto…).
+ * Código de cliente: [ESTADO/CIUDAD][ORIGEN]-[TIPO]-[CORRELATIVO], por ejemplo CCMI-G-0015.
+ *   - Estado / ciudad (2 letras): de dónde es el cliente (CC Caracas, VL Valencia, MC Maracaibo, BQ Barquisimeto…).
  *   - Origen (2 letras): de dónde viene la carga (MI Miami, PN Panamá, CN China, ES España, CL Colombia).
  *   - Tipo (1 letra): G general, T tecnología, I industrial, A alimentos, M medicamentos.
  *   - Correlativo (4 dígitos): ÚNICO para todos los clientes, sin importar sede, origen o tipo (0001, 0002…; luego 10000).

@@ -292,8 +292,9 @@ h1, h2, h3 { color: var(--ink); }
 .cx-row:hover { background: var(--sand-2); }
 .cx-stencil { font-family: var(--stencil); font-weight: 700; font-size: 17px; letter-spacing: 0.03em; white-space: nowrap; }
 .cx-who { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.cx-who b { display: block; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cx-who small { display: block; font-size: 13px; color: var(--muted); }
+.cx-who > span:last-child { flex: 1; min-width: 0; }
+.cx-who b { display: block; font-size: 15px; font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
+.cx-who small { display: block; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
 .cx-av { flex: 0 0 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; background: var(--bg); color: var(--fg); font-family: var(--display); font-weight: 900; font-size: 18px; }
 .cx-squares { display: flex; gap: 3px; align-items: center; }
 .cx-squares i { width: 14px; height: 14px; border-radius: 2px; display: block; }
