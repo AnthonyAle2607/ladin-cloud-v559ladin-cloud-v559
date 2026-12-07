@@ -119,16 +119,19 @@ test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar fact
  const before = (await ok('/comisiones')).totals;
  const { rows: [a,b] } = await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion)
    VALUES('LCL-1',1,2,1000,'2026-12-04'),('LCL-2',1,3,400,'2026-12-04') RETURNING id`);
- assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2&mes=2026-12'),{total:50,labels:1});
+ const asesoraUno={advisorId:'u2',advisorName:'Asesora Uno',estimated:50};
+ const asesoraDos={advisorId:'u3',advisorName:'Asesora Dos',estimated:20};
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2,byAdvisor:[asesoraUno,asesoraDos]});
+ assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2&mes=2026-12'),{total:50,labels:1,byAdvisor:[asesoraUno]});
  assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2',3),{total:20,labels:1});
- assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0});
+ assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0,byAdvisor:[]});
  assert.deepEqual((await ok('/comisiones')).totals,before);
  const items = [{description:'Primer flete',labelId:'l'+a.id,cbm:2,agreedAmount:1000,extra:100},
    {description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[items[0],items[0]]})).status,400);
  const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items});
  assert.equal(f.commission,70);
- assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0});
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0,byAdvisor:[]});
  const report=await ok('/comisiones');
  assert.equal(report.totals.pending,before.pending+70);
  const rows=report.items.filter(c=>c.invoiceId===f.id);
@@ -136,7 +139,7 @@ test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar fact
  assert.deepEqual((await ok('/comisiones',3)).items.filter(c=>c.invoiceId===f.id).map(c=>c.invoiceTotal),[400]);
  assert.equal((await ok('/facturas/'+f.id)).paid,0);
  await ok('/facturas/'+f.id+'/anular',1,'POST');
- assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2});
+ assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2,byAdvisor:[asesoraUno,asesoraDos]});
  const ref=await ok('/facturas',1,'POST',{clientId:'c1',items});
  const issued=(await ok('/comisiones')).items.filter(c=>c.invoiceId===ref.id);
  await ok('/comisiones/pagar',1,'POST',{ids:[issued.find(c=>c.advisorId==='u3').id]});

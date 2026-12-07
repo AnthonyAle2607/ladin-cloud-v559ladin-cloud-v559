@@ -556,17 +556,28 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   app.get('/api/comisiones/estimadas', auth, async (req, res) => {
     try {
       const { params, origen } = etiquetasPorFacturar(req);
-      const { rows } = await db.query(`SELECT e.costo_cliente_usd
+      const admin = req.user.rol === 'admin';
+      const { rows } = await db.query(`SELECT e.costo_cliente_usd, COALESCE(e.asesora_id,c.asesora_id) AS asesora_id
+        ${admin ? ", (SELECT u.nombre FROM usuarios u WHERE u.id=COALESCE(e.asesora_id,c.asesora_id)) AS asesora_nombre" : ""}
         ${origen} AND COALESCE(e.asesora_id,c.asesora_id) IS NOT NULL`, params);
       let totalCentavos = 0, labels = 0;
+      const porAsesor = new Map();
       for (const e of rows) {
-        const monto = comisionLcl(Number(e.costo_cliente_usd));
-        if (monto > 0) {
-          totalCentavos += Math.round(monto * 100);
-          labels++;
+        const centavos = Math.round(comisionLcl(Number(e.costo_cliente_usd)) * 100);
+        if (centavos <= 0) continue;
+        totalCentavos += centavos;
+        labels++;
+        if (admin) {
+          const advisorId = `u${e.asesora_id}`;
+          const a = porAsesor.get(advisorId) || { advisorId, advisorName: e.asesora_nombre || 'Asesor no disponible', centavos: 0 };
+          a.centavos += centavos;
+          porAsesor.set(advisorId, a);
         }
       }
-      res.json({ total: totalCentavos / 100, labels });
+      const byAdvisor = [...porAsesor.values()]
+        .sort((a, b) => b.centavos - a.centavos || a.advisorName.localeCompare(b.advisorName, 'es'))
+        .map(({ centavos, ...a }) => ({ ...a, estimated: centavos / 100 }));
+      res.json({ total: totalCentavos / 100, labels, ...(admin ? { byAdvisor } : {}) });
     } catch (e) {
       console.error(e);
       res.status(500).json({ error: 'No se pudo cargar la comisión estimada' });

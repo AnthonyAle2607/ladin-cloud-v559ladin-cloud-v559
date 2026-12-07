@@ -74,7 +74,7 @@
   let filtroEstado = '';
   let filtroAsesorFac = ''; // solo el administrador: vista por asesor (código de asesor)
 
-  function resumenEnVivo(vista, id, endpoint, filtroAsesora, describir) {
+  function resumenEnVivo(vista, id, endpoint, filtroAsesora, describir, actualizarDetalle) {
     const enCurso = new WeakSet();
     return async () => {
       const kpi = $(id);
@@ -92,10 +92,12 @@
         const monto = usd(d.total), detalle = describir(d);
         if (kpi.querySelector('b').textContent !== monto) kpi.querySelector('b').textContent = monto;
         if (kpi.querySelector('small').textContent !== detalle) kpi.querySelector('small').textContent = detalle;
+        actualizarDetalle?.(d);
       } catch (_) {
         if (!vigente()) return;
         kpi.querySelector('b').textContent = '—';
         kpi.querySelector('small').textContent = 'No se pudo actualizar. Se reintentará.';
+        actualizarDetalle?.(null);
       } finally { enCurso.delete(kpi); }
     };
   }
@@ -103,7 +105,7 @@
   const refrescarPorFacturar = resumenEnVivo('billing', 'fxPorFacturar', '/api/facturas/por-facturar',
     () => filtroAsesorFac, (d) => `${d.labels} etiqueta(s) con monto acordado sin facturar`);
   const refrescarComisionEstimada = resumenEnVivo('commissions', 'comEstimada', '/api/comisiones/estimadas',
-    () => comFiltroAsesor, (d) => `${d.labels} etiqueta(s) con proyección. No es un saldo a pagar.`);
+    () => comFiltroAsesor, (d) => `${d.labels} etiqueta(s) con proyección. No es un saldo a pagar.`, (d) => actualizarComisionesPorAsesor?.(d));
 
   // También recoge cambios hechos en otra sesión. No consulta si la vista no está visible.
   const refrescarResumenes = () => currentView === 'commissions' ? refrescarComisionEstimada() : refrescarPorFacturar();
@@ -406,9 +408,14 @@
 
   let comFiltroAsesor = '';
   let comFiltroEstado = '';
+  let actualizarComisionesPorAsesor = null;
+  let cargaComisiones = 0;
 
   async function mostrarComisiones() {
+    const carga = ++cargaComisiones;
+    const vigente = () => carga === cargaComisiones && alCambiar('commissions');
     page().innerHTML = cargando('Comisiones');
+    actualizarComisionesPorAsesor = null;
     const admin = isAdmin();
     let datos, reglas = null;
     try {
@@ -417,8 +424,8 @@
       if (comFiltroEstado) q.set('estado', comFiltroEstado);
       if (window.Periodo?.valor()) q.set('mes', Periodo.valor()); // por mes de la factura
       [datos, reglas] = await Promise.all([api(`/api/comisiones${q.toString() ? '?' + q : ''}`), admin ? api('/api/comisiones/reglas') : null]);
-    } catch (e) { if (alCambiar('commissions')) page().innerHTML = fallo('Comisiones', e); return; }
-    if (!alCambiar('commissions')) return;
+    } catch (e) { if (vigente()) page().innerHTML = fallo('Comisiones', e); return; }
+    if (!vigente()) return;
 
     const t = datos.totals;
     const textoRegla = (tipo, valor, base) => (tipo === 'lcl_etiqueta' ? 'LCL · 5% del flete por etiqueta' : tipo.startsWith('fcl_') ? ({fcl_carga:'FCL · carga: $100',fcl_nacionalizacion:'FCL · nacionalización: $50',fcl_ambos:'FCL · carga $100 + nacionalización $50'}[tipo]) : tipo === 'fijo_cbm' ? `${usd(valor)} por CBM`
@@ -438,9 +445,24 @@
       ${datos.byClient.length ? datos.byClient.map((c) => `<tr><td><span class="code-pill">${esc(c.clientCode || '—')}</span> <b>${esc(c.clientName || 'Sin cliente')}</b></td><td class="fx-num">${c.invoices}</td><td class="fx-num">${usd(c.billed)}</td><td class="fx-num"><b>${usd(c.generated)}</b></td><td class="fx-num">${usd(c.pending)}</td><td class="fx-num">${usd(c.paid)}</td></tr>`).join('') : '<tr><td colspan="6"><div class="empty compact">Aún no hay comisiones generadas.</div></td></tr>'}
     </tbody></table></div></div>`;
 
-    const porAsesor = admin ? `<div class="card section"><h3 style="margin-top:0">Por asesor</h3><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody>
-      ${datos.byAdvisor.length ? datos.byAdvisor.map((a) => `<tr><td><b>${esc(a.advisorName)}</b></td><td class="fx-num">${usd(a.generated)}</td><td class="fx-num">${usd(a.pending)}</td><td class="fx-num">${usd(a.paid)}</td><td class="fx-num">${a.paid > 0 && a.advisorId ? `<button class="btn btn-secondary btn-sm" data-recibo="${esc(a.advisorId)}" data-nombre="${esc(a.advisorName)}">Recibo PDF</button>` : ''}</td></tr>`).join('') : '<tr><td colspan="5"><div class="empty compact">Sin datos todavía.</div></td></tr>'}
-    </tbody></table></div></div>` : '';
+    function filasPorAsesor(proyeccion) {
+      const filas = new Map();
+      const incluir = (a) => !comFiltroAsesor || a.advisorId === comFiltroAsesor;
+      for (const u of asesoras) {
+        const a = { advisorId: u.id, advisorName: u.name };
+        if (incluir(a)) filas.set(a.advisorId, a);
+      }
+      for (const a of [...(proyeccion?.byAdvisor ?? []), ...datos.byAdvisor]) {
+        if (incluir(a)) filas.set(a.advisorId, { ...filas.get(a.advisorId), ...a });
+      }
+      return [...filas.values()]
+        .sort((a, b) => (b.generated || 0) - (a.generated || 0) || a.advisorName.localeCompare(b.advisorName, 'es'))
+        .map((a) => `<tr><td><b>${esc(a.advisorName)}</b></td><td class="fx-num">${proyeccion ? usd(a.estimated ?? 0) : '—'}</td><td class="fx-num"><b>${usd(a.generated ?? 0)}</b></td><td class="fx-num">${usd(a.pending ?? 0)}</td><td class="fx-num">${usd(a.paid ?? 0)}</td><td class="fx-num">${a.paid > 0 && a.advisorId ? `<button class="btn btn-secondary btn-sm" data-recibo="${esc(a.advisorId)}" data-nombre="${esc(a.advisorName)}">Recibo PDF</button>` : ''}</td></tr>`).join('')
+        || '<tr><td colspan="6"><div class="empty compact">No hay asesores con este filtro.</div></td></tr>';
+    }
+    const porAsesor = admin ? `<div class="card section"><h3 style="margin-top:0">Comisiones por asesor</h3>
+      <p class="fx-muted">La estimada LCL viene de etiquetas sin factura y no es pagadera. La generada aparece al facturar, aunque el cliente todavía no haya pagado.</p>
+      <div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Estimada LCL</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente de pago</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody id="comFilasAsesor">${filasPorAsesor(null)}</tbody></table></div></div>` : '';
 
     const reglasHtml = admin ? (() => {
       const propias = new Map(reglas.advisors.map((r) => [r.advisorId, r]));
@@ -461,10 +483,23 @@
       ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.labelNumber ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
     </tbody></table></div></div>`;
 
-    page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones generadas por las facturas de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${porAsesor}${filtros}${detalle}`;
+    page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones generadas por las facturas de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porAsesor}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${filtros}${detalle}`;
+    const filas = $('comFilasAsesor');
+    if (filas) {
+      let anterior = filasPorAsesor(null);
+      actualizarComisionesPorAsesor = (d) => {
+        const html = filasPorAsesor(d);
+        if (html !== anterior) {
+          filas.innerHTML = html;
+          anterior = html;
+        }
+      };
+      filas.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-recibo]');
+        if (b) reciboModal(b.dataset.recibo, b.dataset.nombre);
+      });
+    }
     refrescarComisionEstimada();
-
-    document.querySelectorAll('[data-recibo]').forEach((b) => (b.onclick = () => reciboModal(b.dataset.recibo, b.dataset.nombre)));
     $('comExport')?.addEventListener('click',()=>{
       const safe=v=>typeof v==='string'&&/^[=+@\-\t\r]/.test(v)?"'"+v:v;
       downloadCsv('comisiones-por-servicio.csv',[['Factura','Fecha','Cliente','Asesor','Servicio','Comisión USD','Estado'],...datos.items.flatMap(c=>(c.components?.length?c.components:[{label:c.ruleLabel,amount:c.amount}]).map(p=>[c.invoiceCode,c.invoiceDate,c.clientName,c.advisorName,p.label,p.amount,c.status].map(safe)))]);
