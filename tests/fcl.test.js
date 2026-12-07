@@ -21,7 +21,7 @@ before(async()=>{
  await pool.query(`CREATE TABLE usuarios(id SERIAL PRIMARY KEY,nombre TEXT,email TEXT,rol TEXT,activo BOOLEAN DEFAULT TRUE,codigo_asesora TEXT);
  CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id));
  CREATE TABLE contenedores(id SERIAL PRIMARY KEY,numero TEXT,fecha_estimada DATE,fecha_llegada DATE);
- CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,numero TEXT,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),costo_cliente_usd NUMERIC(12,2),cbm_real_china NUMERIC(12,3),cbm_packing_list NUMERIC(12,3),fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,numero TEXT,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),tipo_mercancia TEXT,costo_cliente_usd NUMERIC(12,2),etiqueta_padre_id INTEGER REFERENCES etiquetas(id),cajas_en_china INTEGER,cajas_packing_list INTEGER,cbm_real_china NUMERIC(12,3),cbm_packing_list NUMERIC(12,3),fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
  INSERT INTO usuarios(nombre,rol,codigo_asesora) VALUES('Admin','admin',NULL),('Asesora Uno','asesora','ASE-001'),('Asesora Dos','asesora','ASE-002'),('Operaciones','operaciones',NULL),('Almacén','almacen',NULL);
  INSERT INTO clientes(nombre,apellido,codigo_cliente,telefono,asesora_id) VALUES('Cliente','Prueba','CCCN-G-0001','04140000000',2);
  INSERT INTO contenedores(numero,fecha_estimada) VALUES('FCL-TEST','2027-01-10');`);
@@ -117,8 +117,14 @@ test('carrera entre anulación y pago nunca paga comisión de factura anulada',a
 });
 test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar facturas', async () => {
  const before = (await ok('/comisiones')).totals;
- const { rows: [a,b] } = await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion)
-   VALUES('LCL-1',1,2,1000,'2026-12-04'),('LCL-2',1,3,400,'2026-12-04') RETURNING id`);
+ const { rows: [a,b,sinRecepcion] } = await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion,cbm_packing_list,cbm_real_china,tarifa_lcl_usd_cbm)
+   VALUES('LCL-1',1,2,9999,'2026-12-04',9,2,500),('LCL-2',1,3,NULL,'2026-12-04',5,2,200),
+     ('LCL-SIN-RECIBIR',1,2,900,'2026-12-04',9,NULL,500),('LCL-SIN-TARIFA',1,2,500,'2026-12-04',5,2,NULL) RETURNING id`);
+ await pool.query('UPDATE etiquetas SET etiqueta_padre_id=$1,cajas_packing_list=3 WHERE id=$2',[a.id,b.id]);
+ const pendientes=await ok('/facturas/pendientes/c1');
+ assert.deepEqual(pendientes.map(l=>[l.number,l.cbm,l.seaRate,l.freight]),[['LCL-1',2,500,1000],['LCL-2',2,200,400]]);
+ assert.deepEqual(await ok('/facturas/por-facturar'),{total:1400,labels:2});
+ assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{labelId:'l'+sinRecepcion.id,description:'Aún no recibida',cbm:9,seaRate:500}]})).status,409);
  const asesoraUno={advisorId:'u2',advisorName:'Asesora Uno',estimated:50};
  const asesoraDos={advisorId:'u3',advisorName:'Asesora Dos',estimated:20};
  assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2,byAdvisor:[asesoraUno,asesoraDos]});
@@ -126,11 +132,15 @@ test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar fact
  assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2',3),{total:20,labels:1});
  assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0,byAdvisor:[]});
  assert.deepEqual((await ok('/comisiones')).totals,before);
- const items = [{description:'Primer flete',labelId:'l'+a.id,cbm:2,agreedAmount:1000,extra:100},
+ const items = [{description:'Primer flete',labelId:'l'+a.id,cbm:2,seaRate:500,agreedAmount:9999,extra:100},
    {description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[items[0],items[0]]})).status,400);
+ assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{...items[0],cbm:9}]})).status,409);
+ assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{...items[0],seaRate:660}]})).status,409);
  const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items});
+ assert.equal(f.total,1500);
  assert.equal(f.commission,70);
+ assert.deepEqual(await ok('/facturas/por-facturar'),{total:0,labels:0});
  assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0,byAdvisor:[]});
  const report=await ok('/comisiones');
  assert.equal(report.totals.pending,before.pending+70);

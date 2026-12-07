@@ -16,6 +16,8 @@ Todos se pueden ejecutar más de una vez sin problema.
 
 **Comisiones LCL:** antes de publicar el cambio de 5% por etiqueta, aplica `20261207000000_comisiones_lcl_etiqueta.sql` en PostgreSQL/Supabase. La migración conserva las comisiones históricas y permite varias comisiones en una factura. Las instalaciones SQLite antiguas deben migrar a PostgreSQL para facturar varias etiquetas con comisión en una misma factura.
 
+**Tarifa LCL por etiqueta:** antes de publicar, ejecuta la migración de Supabase `20261207000100_tarifa_lcl_por_etiqueta.sql`. Agrega una tarifa opcional, sin inferirla del total cotizado ni alterar datos históricos. Completa la tarifa comercial de cada recepción pendiente en Shipping marks para que vuelva a entrar en los indicadores.
+
 ## 2. Crear el proyecto en Vercel
 
 1. *Add New… → Project* e importa el repositorio `ladin-cloud-v559ladin-cloud-v559` (rama `main`, o la rama que quieras publicar).
