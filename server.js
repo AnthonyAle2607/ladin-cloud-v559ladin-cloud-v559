@@ -30,6 +30,7 @@ const webPublica = require('./web-publica');
 const tienda = require('./tienda');
 const rutas = require('./rutas');
 const fcl = require('./fcl');
+const reasignacion = require('./reasignacion');
 
 const execFileAsync = promisify(execFile);
 const UPLOAD_ROOT = path.join(__dirname, 'uploads', 'quejas');
@@ -178,7 +179,7 @@ function labelOut(r, family = {}) {
     id: pref('l', r.id),
     number: r.numero,
     clientId: r.cliente_id ? pref('c', r.cliente_id) : '',
-    // Asesora que trabajó la etiqueta (la del cliente al crearla); no cambia al reasignar la cartera.
+    // La asesora responsable sigue la reasignación de cartera del cliente.
     advisorId: r.asesora_id ? pref('u', r.asesora_id) : '',
     // Costo total en USD acordado con el cliente al crear la etiqueta (llena la factura y la comisión).
     clientCost: r.costo_cliente_usd == null ? '' : Number(r.costo_cliente_usd),
@@ -738,56 +739,7 @@ app.delete('/api/clientes/:id', auth, async (req, res) => {
   }
 });
 
-app.post('/api/admin/reassign-clients', auth, async (req, res) => {
-  let client;
-  try {
-    if (req.user.rol !== 'admin') return res.status(403).json({ error: 'Solo el administrador puede reasignar carteras' });
-    const sourceId = intId(req.body?.sourceAdvisorId);
-    const targetIds = [...new Set((req.body?.targetAdvisorIds || []).map(intId).filter(Boolean))];
-    const requestedIds = [...new Set((req.body?.clientIds || []).map(intId).filter(Boolean))];
-
-    if (!sourceId) return res.status(400).json({ error: 'Debes indicar la asesora de origen' });
-    if (!targetIds.length) return res.status(400).json({ error: 'Selecciona al menos una asesora destino' });
-
-    const source = await db.query('SELECT id,nombre,rol FROM usuarios WHERE id=$1', [sourceId]);
-    // El administrador también puede tener clientes (los que registra él mismo) y repartirlos.
-    if (!source.rows.length || !['asesora', 'admin'].includes(source.rows[0].rol)) return res.status(400).json({ error: 'La asesora de origen no es válida' });
-
-    const targets = await db.query("SELECT id,nombre FROM usuarios WHERE id=ANY($1::int[]) AND rol='asesora' AND activo=TRUE", [targetIds]);
-    if (targets.rows.length !== targetIds.length) return res.status(400).json({ error: 'Todas las asesoras destino deben estar activas' });
-
-    let where = 'asesora_id=$1', params = [sourceId];
-    if (requestedIds.length) {
-      where += ' AND id=ANY($2::int[])';
-      params.push(requestedIds);
-    }
-
-    const clients = await db.query(`SELECT id,codigo_cliente FROM clientes WHERE ${where} ORDER BY id`, params);
-    if (!clients.rows.length) return res.status(400).json({ error: 'No hay clientes seleccionados para reasignar' });
-
-    client = await db.connect();
-    await client.query('BEGIN');
-    const distribution = {};
-    for (let i = 0; i < clients.rows.length; i++) {
-      const target = targets.rows[i % targets.rows.length];
-      await client.query('UPDATE clientes SET asesora_id=$1,fecha_actualizacion=CURRENT_TIMESTAMP WHERE id=$2', [target.id, clients.rows[i].id]);
-      await client.query('INSERT INTO historial(usuario_id,accion,tabla_afectada,registro_id,descripcion) VALUES($1,$2,$3,$4,$5)', [
-        req.user.id, `Cliente ${clients.rows[i].codigo_cliente || clients.rows[i].id} reasignado a ${target.nombre}`, 'clientes', clients.rows[i].id, `Reasignado desde ${source.rows[0].nombre} a ${target.nombre}`
-      ]);
-      distribution[target.id] = (distribution[target.id] || 0) + 1;
-    }
-    await client.query('COMMIT');
-
-    const labels = await db.query('SELECT COUNT(*)::int AS n FROM etiquetas e WHERE e.cliente_id=ANY($1::int[])', [clients.rows.map(r => r.id)]);
-    res.json({ ok: true, moved: clients.rows.length, labels: labels.rows[0].n, distribution });
-  } catch (e) {
-    if (client) await client.query('ROLLBACK').catch(() => {});
-    console.error(e);
-    res.status(500).json({ error: 'No se pudo reasignar la cartera' });
-  } finally {
-    if (client) client.release?.();
-  }
-});
+reasignacion.registrar(app, { db, auth, intId });
 
 /* ==========================================================================
    GESTIÓN DE CONTENEDORES
@@ -938,12 +890,31 @@ async function fijarCostoEtiqueta(fila, costo) {
   } catch (e) { console.error('Costo de la etiqueta no guardado (¿falta la migración 20261113000000?):', e.message); }
 }
 
-/** Guarda en la etiqueta su asesora. Sin la migración 20261110000000 la columna no existe: la etiqueta se guarda igual. */
-async function fijarAsesoraEtiqueta(fila, asesoraId) {
+/** Sincroniza una etiqueta recién creada o vinculada a otro cliente bajo el mismo bloqueo de cartera. */
+async function fijarAsesoraEtiqueta(fila) {
+  if (!db.isPostgres()) {
+    try {
+      const cliente = (await db.query('SELECT asesora_id FROM clientes WHERE id=$1', [fila.cliente_id])).rows[0];
+      await db.query('UPDATE etiquetas SET asesora_id=$1 WHERE id=$2', [cliente?.asesora_id ?? null, fila.id]);
+      fila.asesora_id = cliente?.asesora_id ?? null;
+    } catch (error) { console.error('Asesora de la etiqueta no guardada:', error.message); }
+    return;
+  }
+  const tx = await db.connect();
   try {
-    await db.query('UPDATE etiquetas SET asesora_id=$1 WHERE id=$2', [asesoraId || null, fila.id]);
-    fila.asesora_id = asesoraId || null;
-  } catch (e) { console.error('Asesora de la etiqueta no guardada (¿falta la migración 20261110000000?):', e.message); }
+    await tx.query('BEGIN');
+    const cliente = (await tx.query('SELECT asesora_id FROM clientes WHERE id=$1 FOR UPDATE', [fila.cliente_id])).rows[0];
+    const r = await tx.query('UPDATE etiquetas SET asesora_id=$1 WHERE id=$2 AND cliente_id IS NOT DISTINCT FROM $3 RETURNING asesora_id', [
+      cliente?.asesora_id ?? null, fila.id, fila.cliente_id
+    ]);
+    await tx.query('COMMIT');
+    if (r.rows.length) fila.asesora_id = r.rows[0].asesora_id;
+  } catch (error) {
+    await tx.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    tx.release?.();
+  }
 }
 
 /**
@@ -1064,7 +1035,7 @@ app.post('/api/etiquetas', auth, async (req, res) => {
     const area = estadoValido(b.destinationState);
     if (area) await fijarAreaEtiqueta(r.rows[0], area);
 
-    await fijarAsesoraEtiqueta(r.rows[0], c.rows[0].asesora_id);
+    await fijarAsesoraEtiqueta(r.rows[0]);
     await logAction(req.user.id, `Etiqueta ${labelNumber} agregada`, 'etiquetas', r.rows[0].id, `Se creó la etiqueta ${labelNumber}.`);
     res.status(201).json(labelOut(r.rows[0]));
   } catch (e) {
@@ -1111,8 +1082,7 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
     }
     // Si la etiqueta pasa a otro cliente, queda con la asesora de ese cliente; si no, conserva la suya.
     if (Number(old.cliente_id) !== Number(clientId)) {
-      const nuevo = await db.query('SELECT asesora_id FROM clientes WHERE id=$1', [clientId]);
-      await fijarAsesoraEtiqueta(r.rows[0], nuevo.rows[0]?.asesora_id ?? null);
+      await fijarAsesoraEtiqueta(r.rows[0]);
     }
     await logAction(req.user.id, `Etiqueta ${labelNumber} actualizada`, 'etiquetas', id, `Se actualizó la etiqueta.`);
     await appMovil.avisarCambioDeEstado(db, old, r.rows[0]); // avisa al cliente solo si cambió lo que ve en la app

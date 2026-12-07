@@ -7,7 +7,7 @@ const {Pool}=require('pg');
 const express=require('express');
 const path=require('node:path');
 const fs=require('node:fs');
-const fcl=require('../fcl'),billing=require('../facturacion'),routes=require('../rutas');
+const fcl=require('../fcl'),billing=require('../facturacion'),routes=require('../rutas'),reasignacion=require('../reasignacion');
 let pool,server,base,container;
 const intId=v=>{const n=Number(String(v||'').replace(/^[a-z]+/i,''));return Number.isInteger(n)&&n>0?n:null;};
 async function req(url,user=1,method='GET',body){const r=await fetch(base+'/api'+url,{method,headers:{'Content-Type':'application/json','x-test-user':String(user)},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,data:await r.json()};}
@@ -19,7 +19,8 @@ before(async()=>{
  pool=new Pool({host:'127.0.0.1',port,user:'postgres',password:'fcl-test-local',database:'postgres'});
  for(let i=0;i<40;i++){try{await pool.query('SELECT 1');break;}catch(e){if(i===39)throw e;await new Promise(r=>setTimeout(r,250));}}
  await pool.query(`CREATE TABLE usuarios(id SERIAL PRIMARY KEY,nombre TEXT,email TEXT,rol TEXT,activo BOOLEAN DEFAULT TRUE,codigo_asesora TEXT);
- CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id));
+ CREATE TABLE clientes(id SERIAL PRIMARY KEY,nombre TEXT,apellido TEXT,codigo_cliente TEXT,telefono TEXT,asesora_id INTEGER REFERENCES usuarios(id),fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE historial(id SERIAL PRIMARY KEY,usuario_id INTEGER,accion TEXT,tabla_afectada TEXT,registro_id INTEGER,descripcion TEXT);
  CREATE TABLE contenedores(id SERIAL PRIMARY KEY,numero TEXT,fecha_estimada DATE,fecha_llegada DATE);
  CREATE TABLE etiquetas(id SERIAL PRIMARY KEY,numero TEXT,cliente_id INTEGER REFERENCES clientes(id),asesora_id INTEGER REFERENCES usuarios(id),tipo_mercancia TEXT,costo_cliente_usd NUMERIC(12,2),etiqueta_padre_id INTEGER REFERENCES etiquetas(id),cajas_en_china INTEGER,cajas_packing_list INTEGER,cbm_real_china NUMERIC(12,3),cbm_packing_list NUMERIC(12,3),fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP,fecha_actualizacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
  INSERT INTO usuarios(nombre,rol,codigo_asesora) VALUES('Admin','admin',NULL),('Asesora Uno','asesora','ASE-001'),('Asesora Dos','asesora','ASE-002'),('Operaciones','operaciones',NULL),('Almacén','almacen',NULL);
@@ -29,7 +30,7 @@ before(async()=>{
  await pool.query("INSERT INTO comision_reglas(tipo,valor) VALUES('porcentaje_total',10)");
  const app=express();app.use(express.json());
  const auth=async(req,res,next)=>{req.user=(await pool.query('SELECT * FROM usuarios WHERE id=$1',[Number(req.headers['x-test-user']||1)])).rows[0];if(!req.user)return res.status(401).json({error:'No autorizado'});if(!routes.accesoOperativo(req.user,req.method,req.originalUrl))return res.status(403).json({error:'No autorizado'});next();};
- billing.registrar(app,{db:pool,auth,intId,logAction:async()=>{},JWT_SECRET:'test-local-not-a-production-key-1234'});fcl.registrar(app,{db:pool,auth});
+ billing.registrar(app,{db:pool,auth,intId,logAction:async()=>{},JWT_SECRET:'test-local-not-a-production-key-1234'});fcl.registrar(app,{db:pool,auth}); reasignacion.registrar(app,{db:pool,auth,intId});
  app.get('/api/bootstrap',auth,async(req,res)=>res.json({users:(await pool.query('SELECT * FROM usuarios')).rows.map(u=>({id:'u'+u.id,name:u.nombre,role:u.rol,active:u.activo,advisorCode:u.codigo_asesora})),clients:[],containers:[],labels:[],reminders:[],history:[],complaints:[],teamNotes:[]}));
  app.use(express.static(path.join(__dirname,'../public')));server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));base='http://127.0.0.1:'+server.address().port;
 });
@@ -173,4 +174,57 @@ test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
   await page.setExtraHTTPHeaders({'x-test-user':'4'});await page.evaluate(async()=>{session={userId:'u4',token:'test'};await loadRemote();mount();currentView='fcl';renderView();});await page.waitForSelector('#fclRoot');await page.locator('[data-fcl-view]').first().click();assert.equal(await page.locator('#fcBill').count(),0);
   assert.deepEqual(errors,[]);
  }finally{await browser.close();}
+});
+
+test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y permite reparar un traslado anterior', async () => {
+ const {rows:[a,b]}=await pool.query("INSERT INTO clientes(nombre,asesora_id) VALUES('Cartera A',2),('Cartera B',2) RETURNING id");
+ const {rows:[itemPend,itemPaid,itemEstim,itemPacking,otro]}=await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,cbm_packing_list,cbm_real_china,tarifa_lcl_usd_cbm)
+   VALUES('TR-PEND',$1,2,9,.5,600),('TR-PAGADA',$1,2,8,.25,600),('TR-EST',$1,2,7,.1,600),
+   ('TR-PL',$1,2,10,NULL,600),('TR-OTRA',$2,2,3,NULL,600) RETURNING id`,[a.id,b.id]);
+ await pool.query('UPDATE etiquetas SET etiqueta_padre_id=$1 WHERE id=$2',[itemPend.id,itemEstim.id]);
+ const issue = item => ok('/facturas',1,'POST',{clientId:'c'+a.id,items:[{labelId:'l'+item.id,description:'Prueba de cartera'}]});
+ const pendiente=await issue(itemPend),pagada=await issue(itemPaid);
+ const paid=(await ok('/comisiones')).items.find(x=>x.invoiceId===pagada.id);
+ await ok('/comisiones/pagar',1,'POST',{ids:[paid.id]});
+ const q='/admin/reassign-clients';
+ const data={sourceAdvisorId:'u2',targetAdvisorIds:['u3'],clientIds:['c'+a.id]};
+ assert.equal((await req(q,2,'POST',data)).status,403);
+ assert.equal((await req(q,1,'POST',{...data,clientIds:[]})).status,400);
+ assert.equal((await req(q,1,'POST',{...data,clientIds:['c'+a.id,'c999999']})).status,409);
+ assert.equal((await pool.query('SELECT asesora_id FROM clientes WHERE id=$1',[a.id])).rows[0].asesora_id,2);
+ assert.equal((await req(q,1,'POST',{...data,targetAdvisorIds:['u2']})).status,400);
+
+ // Forzar un fallo al registrar la bitácora prueba que no quedan transferencias financieras a medias.
+ await pool.query("ALTER TABLE historial ADD CONSTRAINT test_historial CHECK (FALSE) NOT VALID");
+ try {
+   assert.equal((await req(q,1,'POST',data)).status,500);
+   assert.equal((await pool.query('SELECT asesora_id FROM clientes WHERE id=$1',[a.id])).rows[0].asesora_id,2);
+   assert.equal((await pool.query('SELECT asesora_id FROM etiquetas WHERE id=$1',[itemEstim.id])).rows[0].asesora_id,2);
+   const orig=(await ok('/comisiones')).items.find(x=>x.invoiceId===pendiente.id);
+   assert.equal(orig.advisorId,'u2');
+ } finally { await pool.query('ALTER TABLE historial DROP CONSTRAINT test_historial'); }
+
+ assert.deepEqual(await ok(q,1,'POST',data),{ok:true,moved:1,synced:0,labels:4,commissions:1,distribution:{3:1}});
+ const labels=(await pool.query('SELECT id,asesora_id,etiqueta_padre_id FROM etiquetas WHERE id=ANY($1::int[]) ORDER BY id',
+   [[itemPend.id,itemPaid.id,itemEstim.id,itemPacking.id,otro.id]])).rows;
+ assert.deepEqual(labels.map(e=>e.asesora_id),[3,3,3,3,2]);
+ assert.equal(labels[2].etiqueta_padre_id,itemPend.id);
+ const all=(await ok('/comisiones')).items;
+ assert.deepEqual(all.filter(c=>c.invoiceId===pendiente.id).map(c=>[c.advisorId,c.status,c.base,c.amount]),[['u3','pendiente',300,15]]);
+ assert.deepEqual(all.filter(c=>c.invoiceId===pagada.id).map(c=>[c.advisorId,c.status,c.amount]),[['u2','pagada',7.5]]);
+ assert.equal((await ok('/facturas/'+pendiente.id)).advisorId,'u2');
+ assert.equal((await ok('/comisiones',2)).items.some(c=>c.invoiceId===pendiente.id),false);
+ assert.equal((await ok('/comisiones',3)).items.some(c=>c.invoiceId===pendiente.id),true);
+ assert.deepEqual((await ok('/facturas/pendientes/c'+a.id)).map(e=>e.number),['TR-EST']);
+ const estim=(await ok('/comisiones/estimadas?asesora=u3')).byAdvisor.find(e=>e.advisorId==='u3');
+ assert(estim?.estimated>=3); // .1 CBM real en China × 600 USD/CBM × 5%, no los 7 CBM del Packing List.
+ assert.equal((await req(q,1,'POST',data)).status,409);
+
+ // Simula el caso existente: el cliente ya pertenece a la nueva asesora, pero quedó una etiqueta antigua.
+ await pool.query('UPDATE etiquetas SET asesora_id=2 WHERE id=$1',[itemEstim.id]);
+ await pool.query('UPDATE comisiones SET asesora_id=2 WHERE factura_id=$1',[Number(pendiente.id.replace(/^f/,''))]);
+ const sync={sourceAdvisorId:'u3',syncExisting:true,clientIds:['c'+a.id],targetAdvisorIds:[]};
+ assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:1,commissions:1,distribution:{3:1}});
+ assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:0,commissions:0,distribution:{3:1}});
+ assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM historial WHERE registro_id=$1',[a.id])).rows[0].n,2);
 });

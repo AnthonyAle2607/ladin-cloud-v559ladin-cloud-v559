@@ -9,19 +9,19 @@ facturación por asesor, reportes e IA como filtro de documentos.
   usuarios y códigos (pantalla «Usuarios»).
 - **Asesora en el perfil del cliente**: la ficha del cliente y la app móvil muestran su asesora y su código.
 - **Reasignar cartera** (administrador): elegir asesora de origen, marcar clientes (o todos) y moverlos a una o
-  varias asesoras. Solo cambia la asignación y deja constancia en el historial; no se borra nada.
+  varias asesoras. El cambio de cartera y sus efectos quedan registrados en el historial.
 - No hay un módulo CRM: queda descartado por ahora (ver «Reportes»).
 
 ## Nuevo
 
 ### Asesora en la etiqueta
-- Cada etiqueta guarda su asesora (`etiquetas.asesora_id`): la del cliente cuando se creó. **No cambia al reasignar**:
-  las etiquetas, estadísticas y comisiones anteriores siguen siendo de quien las trabajó; las nuevas son de la
-  asesora nueva. Si la etiqueta pasa a otro cliente, toma la asesora de ese cliente.
-- Se ve en el formulario de la etiqueta («Asesora de la etiqueta: Mariana · ASE-001 · el cliente hoy está con
-  Mariel») y en el CSV de etiquetas.
-- La **factura y su comisión** van a la asesora de las etiquetas facturadas (si todas son de la misma); si no, a la
-  asesora actual del cliente.
+- La reasignación mueve las etiquetas principales y secundarias junto con el cliente. La estimación LCL pasa a la
+  asesora nueva; también pasan las comisiones LCL por etiqueta que están pendientes de pago, sin cambiar el importe.
+- Las comisiones pagadas o anuladas, las operaciones FCL y la responsable de las facturas ya emitidas se conservan.
+- Para reparar un cliente movido antes de este cambio: en «Reasignar cartera», selecciona a su asesora **actual**,
+  marca solo los clientes afectados y usa «Sincronizar con asesora actual». No se cambia la cartera.
+- La facturación y el 5% LCL usan los CBM registrados en «CBM real recibido en almacén China» por la recepción, multiplicados
+  por la tarifa acordada de la etiqueta. El volumen del Packing List no se usa para ese cálculo.
 
 ### Cobranza desde la llegada a Venezuela
 - Los tramos (0-15, 16-30, 31-60, +60) cuentan desde que la mercancía **llega a Venezuela**, no desde la factura:
