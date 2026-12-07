@@ -421,18 +421,18 @@
     if (!alCambiar('commissions')) return;
 
     const t = datos.totals;
-    const textoRegla = (tipo, valor, base) => (tipo.startsWith('fcl_') ? ({fcl_carga:'FCL · carga: $100',fcl_nacionalizacion:'FCL · nacionalización: $50',fcl_ambos:'FCL · carga $100 + nacionalización $50'}[tipo]) : tipo === 'fijo_cbm' ? `${usd(valor)} por CBM`
+    const textoRegla = (tipo, valor, base) => (tipo === 'lcl_etiqueta' ? 'LCL · 5% del flete por etiqueta' : tipo.startsWith('fcl_') ? ({fcl_carga:'FCL · carga: $100',fcl_nacionalizacion:'FCL · nacionalización: $50',fcl_ambos:'FCL · carga $100 + nacionalización $50'}[tipo]) : tipo === 'fijo_cbm' ? `${usd(valor)} por CBM`
       : tipo === 'porcentaje_tarifa_base' ? `${valor} % de una tarifa base${base ? ` de ${usd(base)}` : ''} por CBM`
       : `${valor} % ${tipo === 'porcentaje_flete' ? 'del flete marítimo' : 'del total de la factura'}`);
     const asesoras = db.users.filter((u) => u.role === 'asesora' && u.active);
 
     const kpis = `<div class="fx-kpis">
-      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="Proyectada sobre etiquetas sin factura, según su monto acordado y la regla vigente. No incluye extras de factura ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
+      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="LCL: 5% del flete acordado por etiqueta sin factura. No incluye extras ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
       <div class="fx-kpi"><span>Generadas</span><b>${usd(t.generated)}</b></div>
       <div class="fx-kpi"><span>Pendientes de pago</span><b>${usd(t.pending)}</b></div>
       <div class="fx-kpi"><span>Pagadas</span><b>${usd(t.paid)}</b></div></div>`;
 
-    const reglaAsesor = !admin && datos.rule ? `<div class="fx-box"><h3>Tu regla de comisión</h3><p style="margin:0">${datos.rule.valor > 0 ? esc(textoRegla(datos.rule.tipo, datos.rule.valor, datos.rule.tarifaBase)) : 'Todavía no tienes una comisión definida; la define el administrador.'}</p></div>` : '';
+    const reglaAsesor = !admin && datos.rule ? `<div class="fx-box"><h3>Tu regla para facturas manuales</h3><p style="margin:0">${datos.rule.valor > 0 ? esc(textoRegla(datos.rule.tipo, datos.rule.valor, datos.rule.tarifaBase)) : 'Todavía no tienes una comisión definida; la define el administrador.'}</p></div>` : '';
 
     const porCliente = `<div class="card section"><h3 style="margin-top:0">${admin ? 'Por cliente' : 'Mis comisiones por cliente'}</h3><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Cliente</th><th class="fx-num">Facturas</th><th class="fx-num">Facturado</th><th class="fx-num">Comisión generada</th><th class="fx-num">Pendiente</th><th class="fx-num">Pagada</th></tr></thead><tbody>
       ${datos.byClient.length ? datos.byClient.map((c) => `<tr><td><span class="code-pill">${esc(c.clientCode || '—')}</span> <b>${esc(c.clientName || 'Sin cliente')}</b></td><td class="fx-num">${c.invoices}</td><td class="fx-num">${usd(c.billed)}</td><td class="fx-num"><b>${usd(c.generated)}</b></td><td class="fx-num">${usd(c.pending)}</td><td class="fx-num">${usd(c.paid)}</td></tr>`).join('') : '<tr><td colspan="6"><div class="empty compact">Aún no hay comisiones generadas.</div></td></tr>'}
@@ -445,10 +445,10 @@
     const reglasHtml = admin ? (() => {
       const propias = new Map(reglas.advisors.map((r) => [r.advisorId, r]));
       return `<div class="fx-box"><h3>Reglas de comisión</h3>
-        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> hasta que configures una regla, las comisiones se generan en $0.00.</span> ' : ''}Las reglas generales se aplican a facturas no FCL. FCL conserva sus comisiones fijas: carga $100, nacionalización $50 y ambos $150.</p>
+        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> hasta que configures una regla, las comisiones se generan en $0.00.</span> ' : ''}LCL: 5% del flete de cada etiqueta para su asesora, sin extras. Las reglas editables se usan para facturas manuales sin etiquetas y comisiones generales anteriores; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
         <div class="fx-rule-row"><span><b>Global:</b> ${esc(textoRegla(reglas.global.type, reglas.global.value, reglas.global.baseRate))}</span><button class="btn btn-secondary btn-sm" data-regla="">Cambiar</button></div>
         ${asesoras.map((u) => { const r = propias.get(u.id); return `<div class="fx-rule-row"><span>${esc(u.name)}${u.advisorCode ? ` <span class="code-pill">${esc(u.advisorCode)}</span>` : ''}: ${r ? esc(textoRegla(r.type, r.value, r.baseRate || reglas.global.baseRate)) : '<span class="fx-muted">usa la global</span>'}</span><button class="btn btn-secondary btn-sm" data-regla="${esc(u.id)}">${r ? 'Cambiar' : 'Regla propia'}</button></div>`; }).join('')}
-        <div class="row" style="margin-top:10px"><button class="btn btn-secondary btn-sm" id="comRecalcular">Recalcular pendientes generales (no FCL)</button></div></div>`;
+        <div class="row" style="margin-top:10px"><button class="btn btn-secondary btn-sm" id="comRecalcular">Recalcular pendientes generales (no LCL ni FCL)</button></div></div>`;
     })() : '';
 
     const porTipo = '<div class="card section"><h3>Desglose por servicio</h3><div class="table-wrap"><table class="table"><thead><tr><th>Servicio</th><th>Generada</th><th>Pendiente</th><th>Pagada</th></tr></thead><tbody>'+ (datos.byType||[]).map(t=>`<tr><td>${esc(t.label)}</td><td>${usd(t.generated)}</td><td>${usd(t.pending)}</td><td>${usd(t.paid)}</td></tr>`).join('')+'</tbody></table></div><button class="btn btn-secondary btn-sm" id="comExport">Exportar detalle por servicio</button></div>';
@@ -458,7 +458,7 @@
       ${admin ? '<button class="btn btn-primary btn-sm" id="comPagar">Marcar seleccionadas como pagadas</button>' : ''}</div>`;
 
     const detalle = `<div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr>${admin ? '<th></th>' : ''}<th>Factura</th><th>Fecha</th><th>Cliente</th>${admin ? '<th>Asesor</th>' : ''}<th class="fx-num">Base</th><th>Regla</th><th class="fx-num">Comisión</th><th>Estado</th></tr></thead><tbody>
-      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span></td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
+      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.labelNumber ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
     </tbody></table></div></div>`;
 
     page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones generadas por las facturas de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${porAsesor}${filtros}${detalle}`;
@@ -474,7 +474,7 @@
     $('comEstado')?.addEventListener('change', (e) => { comFiltroEstado = e.target.value; mostrarComisiones(); });
     document.querySelectorAll('[data-regla]').forEach((b) => (b.onclick = () => reglaModal(b.dataset.regla, reglas, asesoras)));
     $('comRecalcular')?.addEventListener('click', async () => {
-      if (!confirm('Se volverán a calcular las comisiones PENDIENTES con las reglas actuales. Las ya pagadas y las comisiones fijas FCL no se tocan. ¿Continuar?')) return;
+      if (!confirm('Se volverán a calcular las comisiones PENDIENTES con las reglas actuales. Las ya pagadas y las comisiones LCL o FCL no se tocan. ¿Continuar?')) return;
       try { const r = await api('/api/comisiones/recalcular', { method: 'POST' }); aviso(`${r.recalculated} comisión(es) recalculadas`); mostrarComisiones(); } catch (e) { aviso(e.message); }
     });
     $('comPagar')?.addEventListener('click', () => {
