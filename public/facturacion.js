@@ -104,11 +104,7 @@
 
   const refrescarPorFacturar = resumenEnVivo('billing', 'fxPorFacturar', '/api/facturas/por-facturar',
     () => filtroAsesorFac, (d) => `${d.labels} recepción(es) con CBM real y tarifa, aún sin facturar`);
-  const refrescarComisionEstimada = resumenEnVivo('commissions', 'comEstimada', '/api/comisiones/estimadas',
-    () => comFiltroAsesor, (d) => `${d.labels} etiqueta(s) con proyección. No es un saldo a pagar.`, (d) => actualizarComisionesPorAsesor?.(d));
-
-  // También recoge cambios hechos en otra sesión. No consulta si la vista no está visible.
-  const refrescarResumenes = () => currentView === 'commissions' ? refrescarComisionEstimada() : refrescarPorFacturar();
+  const refrescarResumenes = () => refrescarPorFacturar();
   window.setInterval(refrescarResumenes, 15000);
   document.addEventListener('visibilitychange', refrescarResumenes);
   window.addEventListener('focus', refrescarResumenes);
@@ -139,7 +135,7 @@
         <input type="search" id="fxBuscar" placeholder="Buscar por código, cliente o asesor" value="${esc(filtroTexto)}" aria-label="Buscar facturas">
         <select id="fxEstado" aria-label="Estado de pago"><option value="">Todos los estados</option>${Object.entries(ESTADO_PAGO).map(([k, v]) => `<option value="${k}" ${filtroEstado === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
       </div>
-      <div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Factura</th><th>Fecha</th><th>Cliente</th><th>Asesor</th><th class="fx-num">Total</th><th class="fx-num">Pagado</th><th class="fx-num">Saldo</th><th>Estado</th><th></th></tr></thead><tbody id="fxFilas"></tbody></table></div></div>`;
+      <div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Referencia</th><th>Fecha de comisión</th><th>Cliente</th><th>Asesor</th><th class="fx-num">Total</th><th class="fx-num">Pagado</th><th class="fx-num">Saldo</th><th>Estado</th><th></th></tr></thead><tbody id="fxFilas"></tbody></table></div></div>`;
     pintarFacturas();
     refrescarPorFacturar();
     $('fxBuscar').oninput = (e) => { filtroTexto = e.target.value; pintarFacturas(); };
@@ -326,7 +322,7 @@
       try { await api(`/api/facturas/${encodeURIComponent(f.id)}/pagos/${encodeURIComponent(b.dataset.borrarPago)}`, { method: 'DELETE' }); facturaDetalle(f.id); if (currentView === 'billing') mostrarFacturacion(); else if(currentView === 'fcl') renderView(); } catch (e) { aviso(e.message); }
     }));
     $('fxAnular')?.addEventListener('click', async () => {
-      if (!confirm(`¿Anular la factura ${f.codigo}? Sus shipping marks quedarán libres para volver a facturarse y su comisión se anula.`)) return;
+      if (!confirm(`¿Anular la factura ${f.codigo}? Sus shipping marks quedarán libres para volver a facturarse Las comisiones LCL por recepción en almacén se conservan.`)) return;
       try { await api(`/api/facturas/${encodeURIComponent(f.id)}/anular`, { method: 'POST' }); closeModal(); aviso('Factura anulada'); if (currentView === 'billing') mostrarFacturacion(); else if(currentView === 'fcl') renderView(); } catch (e) { aviso(e.message); }
     });
   }
@@ -408,14 +404,14 @@
 
   let comFiltroAsesor = '';
   let comFiltroEstado = '';
-  let actualizarComisionesPorAsesor = null;
+
   let cargaComisiones = 0;
 
   async function mostrarComisiones() {
     const carga = ++cargaComisiones;
     const vigente = () => carga === cargaComisiones && alCambiar('commissions');
     page().innerHTML = cargando('Comisiones');
-    actualizarComisionesPorAsesor = null;
+
     const admin = isAdmin();
     let datos, reglas = null;
     try {
@@ -434,40 +430,39 @@
     const asesoras = db.users.filter((u) => u.role === 'asesora' && u.active);
 
     const kpis = `<div class="fx-kpis">
-      <div class="fx-kpi" id="comEstimada" aria-live="polite" title="LCL: 5% del CBM real recibido × tarifa por etiqueta sin factura. No incluye extras ni FCL."><span>Comisión estimada</span><b>—</b><small>Consultando etiquetas…</small></div>
       <div class="fx-kpi"><span>Generadas</span><b>${usd(t.generated)}</b></div>
       <div class="fx-kpi"><span>Pendientes de pago</span><b>${usd(t.pending)}</b></div>
       <div class="fx-kpi"><span>Pagadas</span><b>${usd(t.paid)}</b></div></div>`;
 
-    const reglaAsesor = !admin && datos.rule ? `<div class="fx-box"><h3>Tu regla para facturas manuales</h3><p style="margin:0">${datos.rule.valor > 0 ? esc(textoRegla(datos.rule.tipo, datos.rule.valor, datos.rule.tarifaBase)) : 'Todavía no tienes una comisión definida; la define el administrador.'}</p></div>` : '';
+    const reglaAsesor = !admin ? '<div class="fx-box"><h3>Comisión por recepción LCL</h3><p>5 % × m³ reales recibidos × tarifa por m³. Si la etiqueta no tiene tarifa propia se usan $660/m³. Se genera al registrar la recepción, sin esperar a la factura.</p></div>' : '';
 
     const porCliente = `<div class="card section"><h3 style="margin-top:0">${admin ? 'Por cliente' : 'Mis comisiones por cliente'}</h3><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Cliente</th><th class="fx-num">Facturas</th><th class="fx-num">Facturado</th><th class="fx-num">Comisión generada</th><th class="fx-num">Pendiente</th><th class="fx-num">Pagada</th></tr></thead><tbody>
       ${datos.byClient.length ? datos.byClient.map((c) => `<tr><td><span class="code-pill">${esc(c.clientCode || '—')}</span> <b>${esc(c.clientName || 'Sin cliente')}</b></td><td class="fx-num">${c.invoices}</td><td class="fx-num">${usd(c.billed)}</td><td class="fx-num"><b>${usd(c.generated)}</b></td><td class="fx-num">${usd(c.pending)}</td><td class="fx-num">${usd(c.paid)}</td></tr>`).join('') : '<tr><td colspan="6"><div class="empty compact">Aún no hay comisiones generadas.</div></td></tr>'}
     </tbody></table></div></div>`;
 
-    function filasPorAsesor(proyeccion) {
+    function filasPorAsesor() {
       const filas = new Map();
       const incluir = (a) => !comFiltroAsesor || a.advisorId === comFiltroAsesor;
       for (const u of asesoras) {
         const a = { advisorId: u.id, advisorName: u.name };
         if (incluir(a)) filas.set(a.advisorId, a);
       }
-      for (const a of [...(proyeccion?.byAdvisor ?? []), ...datos.byAdvisor]) {
+      for (const a of datos.byAdvisor) {
         if (incluir(a)) filas.set(a.advisorId, { ...filas.get(a.advisorId), ...a });
       }
       return [...filas.values()]
         .sort((a, b) => (b.generated || 0) - (a.generated || 0) || a.advisorName.localeCompare(b.advisorName, 'es'))
-        .map((a) => `<tr><td><b>${esc(a.advisorName)}</b></td><td class="fx-num">${proyeccion ? usd(a.estimated ?? 0) : '—'}</td><td class="fx-num"><b>${usd(a.generated ?? 0)}</b></td><td class="fx-num">${usd(a.pending ?? 0)}</td><td class="fx-num">${usd(a.paid ?? 0)}</td><td class="fx-num">${a.paid > 0 && a.advisorId ? `<button class="btn btn-secondary btn-sm" data-recibo="${esc(a.advisorId)}" data-nombre="${esc(a.advisorName)}">Recibo PDF</button>` : ''}</td></tr>`).join('')
-        || '<tr><td colspan="6"><div class="empty compact">No hay asesores con este filtro.</div></td></tr>';
+        .map((a) => `<tr><td><b>${esc(a.advisorName)}</b></td><td class="fx-num"><b>${usd(a.generated ?? 0)}</b></td><td class="fx-num">${usd(a.pending ?? 0)}</td><td class="fx-num">${usd(a.paid ?? 0)}</td><td class="fx-num">${a.paid > 0 && a.advisorId ? `<button class="btn btn-secondary btn-sm" data-recibo="${esc(a.advisorId)}" data-nombre="${esc(a.advisorName)}">Recibo PDF</button>` : ''}</td></tr>`).join('')
+        || '<tr><td colspan="5"><div class="empty compact">No hay asesores con este filtro.</div></td></tr>';
     }
     const porAsesor = admin ? `<div class="card section"><h3 style="margin-top:0">Comisiones por asesor</h3>
-      <p class="fx-muted">La estimada LCL usa el CBM real recibido y la tarifa de etiquetas sin factura; no es pagadera. La generada aparece al facturar, aunque el cliente todavía no haya pagado.</p>
-      <div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Estimada LCL</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente de pago</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody id="comFilasAsesor">${filasPorAsesor(null)}</tbody></table></div></div>` : '';
+      <p class="fx-muted">LCL genera una comisión al registrar m³ reales recibidos en almacén: 5 % × m³ × tarifa de la etiqueta. Si no tiene tarifa propia se usan $660/m³. Facturar no genera otra comisión.</p>
+      <div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente de pago</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody id="comFilasAsesor">${filasPorAsesor()}</tbody></table></div></div>` : '';
 
     const reglasHtml = admin ? (() => {
       const propias = new Map(reglas.advisors.map((r) => [r.advisorId, r]));
       return `<div class="fx-box"><h3>Reglas de comisión</h3>
-        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> hasta que configures una regla, las comisiones se generan en $0.00.</span> ' : ''}LCL: 5% del flete realmente recibido por etiqueta para su asesora, sin extras. Las reglas editables se usan para facturas manuales sin etiquetas y comisiones generales anteriores; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
+        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> las comisiones generales históricas no tienen una regla configurada. LCL usa su 5 % fijo.</span> ' : ''}LCL: 5% del flete realmente recibido por etiqueta para su asesora, sin extras. Las reglas editables solo recalculan comisiones generales históricas; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
         <div class="fx-rule-row"><span><b>Global:</b> ${esc(textoRegla(reglas.global.type, reglas.global.value, reglas.global.baseRate))}</span><button class="btn btn-secondary btn-sm" data-regla="">Cambiar</button></div>
         ${asesoras.map((u) => { const r = propias.get(u.id); return `<div class="fx-rule-row"><span>${esc(u.name)}${u.advisorCode ? ` <span class="code-pill">${esc(u.advisorCode)}</span>` : ''}: ${r ? esc(textoRegla(r.type, r.value, r.baseRate || reglas.global.baseRate)) : '<span class="fx-muted">usa la global</span>'}</span><button class="btn btn-secondary btn-sm" data-regla="${esc(u.id)}">${r ? 'Cambiar' : 'Regla propia'}</button></div>`; }).join('')}
         <div class="row" style="margin-top:10px"><button class="btn btn-secondary btn-sm" id="comRecalcular">Recalcular pendientes generales (no LCL ni FCL)</button></div></div>`;
@@ -479,30 +474,18 @@
       <select id="comEstado" aria-label="Estado"><option value="">Todos los estados</option>${Object.entries(ESTADO_COM).map(([k, v]) => `<option value="${k}" ${comFiltroEstado === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select>
       ${admin ? '<button class="btn btn-primary btn-sm" id="comPagar">Marcar seleccionadas como pagadas</button>' : ''}</div>`;
 
-    const detalle = `<div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr>${admin ? '<th></th>' : ''}<th>Factura</th><th>Fecha</th><th>Cliente</th>${admin ? '<th>Asesor</th>' : ''}<th class="fx-num">Base</th><th>Regla</th><th class="fx-num">Comisión</th><th>Estado</th></tr></thead><tbody>
-      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.labelNumber ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
+    const detalle = `<div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr>${admin ? '<th></th>' : ''}<th>Referencia</th><th>Fecha de comisión</th><th>Cliente</th>${admin ? '<th>Asesor</th>' : ''}<th class="fx-num">Base</th><th>Regla</th><th class="fx-num">Comisión</th><th>Estado</th></tr></thead><tbody>
+      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.source === 'almacen' ? `<br><small class="fx-muted">${c.cbm} m³ × ${usd(c.seaRate)}/m³</small>` : ''}${c.labelNumber && c.invoiceId ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
     </tbody></table></div></div>`;
 
-    page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones generadas por las facturas de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porAsesor}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${filtros}${detalle}`;
-    const filas = $('comFilasAsesor');
-    if (filas) {
-      let anterior = filasPorAsesor(null);
-      actualizarComisionesPorAsesor = (d) => {
-        const html = filasPorAsesor(d);
-        if (html !== anterior) {
-          filas.innerHTML = html;
-          anterior = html;
-        }
-      };
-      filas.addEventListener('click', (e) => {
-        const b = e.target.closest('[data-recibo]');
-        if (b) reciboModal(b.dataset.recibo, b.dataset.nombre);
-      });
-    }
-    refrescarComisionEstimada();
+    page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones por recepción en almacén de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porAsesor}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${filtros}${detalle}`;
+    $('comFilasAsesor')?.addEventListener('click', e => {
+      const b=e.target.closest('[data-recibo]');
+      if(b)reciboModal(b.dataset.recibo,b.dataset.nombre);
+    });
     $('comExport')?.addEventListener('click',()=>{
       const safe=v=>typeof v==='string'&&/^[=+@\-\t\r]/.test(v)?"'"+v:v;
-      downloadCsv('comisiones-por-servicio.csv',[['Factura','Fecha','Cliente','Asesor','Servicio','Comisión USD','Estado'],...datos.items.flatMap(c=>(c.components?.length?c.components:[{label:c.ruleLabel,amount:c.amount}]).map(p=>[c.invoiceCode,c.invoiceDate,c.clientName,c.advisorName,p.label,p.amount,c.status].map(safe)))]);
+      downloadCsv('comisiones-por-servicio.csv',[['Referencia','Fecha de comisión','Cliente','Asesor','Servicio','Comisión USD','Estado'],...datos.items.flatMap(c=>(c.components?.length?c.components:[{label:c.ruleLabel,amount:c.amount}]).map(p=>[c.invoiceCode,c.invoiceDate,c.clientName,c.advisorName,p.label,p.amount,c.status].map(safe)))]);
     });
     $('miRecibo')?.addEventListener('click', () => reciboModal('', me()?.name || ''));
     $('comAsesor')?.addEventListener('change', (e) => { comFiltroAsesor = e.target.value; mostrarComisiones(); });

@@ -43,6 +43,12 @@ Solo para **Production**. No las marques como «All Environments»: las vistas p
 
 ## 4. Desplegar y comprobar
 
+Para comisiones LCL por recepción, aplicar antes del código
+`supabase/migrations/20261210000000_comisiones_recepcion.sql` sobre PostgreSQL, después de las migraciones del 7 de diciembre.
+La migración incorpora etiquetas con CBM real recibido, conserva pagos y usa 5 % del flete, con $660/CBM cuando no hay tarifa propia.
+Es transaccional e idempotente; respaldar la base antes de aplicarla. Las facturas generales dejan de crear comisiones.
+Comprobaciones: `npm run test:etiquetas` y `npm run test:fcl` (esta última requiere Docker y Edge).
+
 Despliega y abre el dominio de Vercel: debe aparecer la pantalla de acceso. En *Deployments → Functions → Logs* no debe haber errores. Prueba entrar, abrir un cliente y descargar una factura en PDF.
 
 ## Límites de Vercel que conviene conocer

@@ -880,7 +880,7 @@ async function fijarAreaEtiqueta(fila, estado) {
   try {
     await db.query('UPDATE etiquetas SET area_destino=$1 WHERE id=$2', [estado, fila.id]);
     fila.area_destino = estado;
-  } catch (e) { if (e.code === '23514' && e.message.startsWith('Rutas:')) throw e; console.error('Área de la etiqueta no guardada (¿falta la migración 20261118000000?):', e.message); }
+  } catch (e) { if (e.code === '23514' && (e.message.startsWith('Rutas:') || e.message.startsWith('Comisiones:'))) throw e; console.error('Área de la etiqueta no guardada (¿falta la migración 20261118000000?):', e.message); }
 }
 
 async function fijarCostoEtiqueta(fila, costo) {
@@ -1039,7 +1039,7 @@ app.post('/api/etiquetas', auth, async (req, res) => {
     await logAction(req.user.id, `Etiqueta ${labelNumber} agregada`, 'etiquetas', r.rows[0].id, `Se creó la etiqueta ${labelNumber}.`);
     res.status(201).json(labelOut(r.rows[0]));
   } catch (e) {
-    if (e.code === '23514' && e.message.startsWith('Rutas:')) return res.status(409).json({ error: e.message });
+    if (e.code === '23514' && (e.message.startsWith('Rutas:') || e.message.startsWith('Comisiones:'))) return res.status(409).json({ error: e.message });
     console.error(e);
     if (e.code === '23505') return res.status(409).json({ error: 'Esa etiqueta ya existe' });
     res.status(500).json({ error: 'No se pudo crear la etiqueta' });
@@ -1088,7 +1088,7 @@ app.put('/api/etiquetas/:id', auth, async (req, res) => {
     await appMovil.avisarCambioDeEstado(db, old, r.rows[0]); // avisa al cliente solo si cambió lo que ve en la app
     res.json(labelOut(r.rows[0]));
   } catch (e) {
-    if (e.code === '23514' && e.message.startsWith('Rutas:')) return res.status(409).json({ error: e.message });
+    if (e.code === '23514' && (e.message.startsWith('Rutas:') || e.message.startsWith('Comisiones:'))) return res.status(409).json({ error: e.message });
     console.error(e);
     if (e.code === '23505') return res.status(409).json({ error: 'Esa etiqueta ya existe' });
     res.status(500).json({ error: 'No se pudo actualizar la etiqueta' });

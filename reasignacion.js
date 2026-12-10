@@ -57,9 +57,11 @@ function registrar(app, { db, auth, intId }) {
         if (!sync) {
           await tx.query('UPDATE clientes SET asesora_id=$1,fecha_actualizacion=CURRENT_TIMESTAMP WHERE id=$2', [target.id, cliente.id]);
         }
+        const recibidas = (await tx.query("SELECT count(*)::int AS n FROM comisiones m JOIN etiquetas e ON e.id=m.etiqueta_id WHERE e.cliente_id=$1 AND m.origen='almacen' AND m.estado='pendiente' AND m.asesora_id IS DISTINCT FROM $2", [cliente.id,target.id])).rows[0].n;
         // Incluye tanto la etiqueta principal como las secundarias por su cliente común.
         const e = await tx.query(`UPDATE etiquetas SET asesora_id=$1,fecha_actualizacion=CURRENT_TIMESTAMP
           WHERE cliente_id=$2 AND asesora_id IS DISTINCT FROM $1 RETURNING id`, [target.id, cliente.id]);
+        await tx.query("UPDATE comisiones m SET asesora_id=$1 FROM etiquetas e WHERE e.id=m.etiqueta_id AND e.cliente_id=$2 AND m.origen='almacen' AND m.estado='pendiente' AND m.asesora_id IS DISTINCT FROM $1", [target.id,cliente.id]);
         // Tras bloquear las etiquetas, también se ven las facturas que terminaron de emitirse mientras esperábamos.
         // No mover FCL, comisiones liquidadas, anuladas ni comisiones históricas que no son por etiqueta.
         const m = await tx.query(`UPDATE comisiones m SET asesora_id=$1
@@ -69,14 +71,14 @@ function registrar(app, { db, auth, intId }) {
             AND m.asesora_id IS DISTINCT FROM $1
           RETURNING m.id`, [target.id, cliente.id]);
         labels += e.rows.length;
-        commissions += m.rows.length;
+        commissions += m.rows.length + recibidas;
         distribution[target.id] = (distribution[target.id] || 0) + 1;
-        if (!sync || e.rows.length || m.rows.length) {
+        if (!sync || e.rows.length || m.rows.length || recibidas) {
           const codigo = cliente.codigo_cliente || cliente.id;
           await tx.query('INSERT INTO historial(usuario_id,accion,tabla_afectada,registro_id,descripcion) VALUES($1,$2,$3,$4,$5)', [
             req.user.id, sync ? `Etiquetas sincronizadas: ${codigo}` : `Cliente ${codigo} reasignado a ${target.nombre}`,
             'clientes', cliente.id,
-            `${sync ? 'Asesora actual: '+target.nombre : source.nombre+' → '+target.nombre}. Etiquetas reasignadas: ${e.rows.length}; comisiones LCL pendientes: ${m.rows.length}.`
+            `${sync ? 'Asesora actual: '+target.nombre : source.nombre+' → '+target.nombre}. Etiquetas reasignadas: ${e.rows.length}; comisiones LCL pendientes: ${m.rows.length + recibidas}.`
           ]);
         }
       }

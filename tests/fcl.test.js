@@ -87,6 +87,10 @@ test('precios inválidos y fallo tardío revierten factura, líneas y comisión'
 });
 test('reportes desglosados, recálculo excluye FCL y conserva comisión general',async()=>{
  const generic=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-04',items:[{description:'Servicio general',cbm:1,seaRate:200}]});
+ assert.equal(generic.commission,null);
+ assert.equal((await pool.query('SELECT id FROM comisiones WHERE factura_id=$1',[generic.id])).rows.length,0);
+ // Una comisión general histórica se sigue pudiendo recalcular.
+ await pool.query("INSERT INTO comisiones(factura_id,asesora_id,cliente_id,base,regla,tasa,monto) VALUES($1,2,1,200,'porcentaje_total',10,20)",[generic.id]);
  const before=(await pool.query("SELECT id,monto,regla FROM comisiones WHERE regla LIKE 'fcl_%' ORDER BY id")).rows;
  await pool.query('UPDATE comision_reglas SET valor=20');
  const recalculated=await ok('/comisiones/recalcular',1,'POST');assert.equal(recalculated.recalculated,1);
@@ -116,46 +120,58 @@ test('carrera entre anulación y pago nunca paga comisión de factura anulada',a
  const row=(await pool.query('SELECT f.estado AS factura,c.estado AS comision FROM facturas f JOIN comisiones c ON c.factura_id=f.id WHERE f.id=$1',[f.id])).rows[0];
  assert(row.factura==='anulada'?row.comision==='anulada':row.comision==='pagada');
 });
-test('LCL estima y paga el 5% por etiqueta, sin cruzar asesoras ni duplicar facturas', async () => {
- const before = (await ok('/comisiones')).totals;
- const { rows: [a,b,sinRecepcion] } = await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion,cbm_packing_list,cbm_real_china,tarifa_lcl_usd_cbm)
-   VALUES('LCL-1',1,2,9999,'2026-12-04',9,2,500),('LCL-2',1,3,NULL,'2026-12-04',5,2,200),
-     ('LCL-SIN-RECIBIR',1,2,900,'2026-12-04',9,NULL,500),('LCL-SIN-TARIFA',1,2,500,'2026-12-04',5,2,NULL) RETURNING id`);
+test('LCL se genera al recibir, usa tarifa de respaldo y se paga sin factura', async () => {
+ const before=(await ok('/comisiones')).totals;
+ const {rows:[a,b,packing,fallback]}=await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion,fecha_actualizacion,cbm_packing_list,cbm_real_china,tarifa_lcl_usd_cbm)
+ VALUES('LCL-1',1,2,9999,'2026-12-04','2026-12-04',9,2,500),('LCL-2',1,3,NULL,'2026-12-04','2026-12-04',5,2,200),
+ ('LCL-SIN-RECIBIR',1,2,900,'2026-12-04','2026-12-04',9,NULL,500),('LCL-SIN-TARIFA',1,2,500,'2026-12-04','2026-12-04',5,2,NULL) RETURNING id`);
+ const mine=async()=> (await ok('/comisiones')).items.filter(c=>[a,b,packing,fallback].some(e=>c.labelId==='l'+e.id));
+ let rows=await mine();assert.equal(rows.length,3);assert(rows.every(c=>c.invoiceId===''&&c.source==='almacen'));
+ assert.equal((await ok('/comisiones')).totals.pending,before.pending+136);
+ assert.equal(rows.find(c=>c.labelId==='l'+fallback.id).amount,66);
+ assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,50);
+ assert.equal((await ok('/comisiones?mes=2026-11')).items.some(c=>c.labelId==='l'+a.id),false);
+ assert.equal((await ok('/comisiones?mes=2026-12')).items.some(c=>c.labelId==='l'+a.id),true);
+ assert.equal((await ok('/comisiones?asesora=u2',3)).items.some(c=>c.labelId==='l'+a.id),false);
+ assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{labelId:'l'+packing.id,description:'Sin recibir'}]})).status,409);
  await pool.query('UPDATE etiquetas SET etiqueta_padre_id=$1,cajas_packing_list=3 WHERE id=$2',[a.id,b.id]);
- const pendientes=await ok('/facturas/pendientes/c1');
- assert.deepEqual(pendientes.map(l=>[l.number,l.cbm,l.seaRate,l.freight]),[['LCL-1',2,500,1000],['LCL-2',2,200,400]]);
- assert.deepEqual(await ok('/facturas/por-facturar'),{total:1400,labels:2});
- assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{labelId:'l'+sinRecepcion.id,description:'Aún no recibida',cbm:9,seaRate:500}]})).status,409);
- const asesoraUno={advisorId:'u2',advisorName:'Asesora Uno',estimated:50};
- const asesoraDos={advisorId:'u3',advisorName:'Asesora Dos',estimated:20};
- assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2,byAdvisor:[asesoraUno,asesoraDos]});
- assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2&mes=2026-12'),{total:50,labels:1,byAdvisor:[asesoraUno]});
- assert.deepEqual(await ok('/comisiones/estimadas?asesora=u2',3),{total:20,labels:1});
- assert.deepEqual(await ok('/comisiones/estimadas?mes=2026-11'),{total:0,labels:0,byAdvisor:[]});
- assert.deepEqual((await ok('/comisiones')).totals,before);
- const items = [{description:'Primer flete',labelId:'l'+a.id,cbm:2,seaRate:500,agreedAmount:9999,extra:100},
-   {description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
+ await pool.query('UPDATE etiquetas SET cbm_real_china=3 WHERE id=$1',[a.id]);
+ rows=await mine();assert.equal(rows.length,3);assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,75);
+ await pool.query('UPDATE etiquetas SET cbm_real_china=2 WHERE id=$1',[a.id]);
+ const issuedBefore=await mine();
+ const c=issuedBefore.find(c=>c.labelId==='l'+b.id);
+ assert.equal((await req('/comisiones/pagar',3,'POST',{ids:[c.id]})).status,403);
+ assert.equal((await ok('/comisiones/pagar',1,'POST',{ids:[c.id]})).paid,1);
+ assert.equal((await ok('/comisiones/pagar',1,'POST',{ids:[c.id]})).paid,0);
+ await assert.rejects(pool.query('UPDATE etiquetas SET cbm_real_china=4 WHERE id=$1',[b.id]),/comisión pagada/);
+ const items=[{description:'Primer flete',labelId:'l'+a.id,cbm:2,seaRate:500,extra:100},{description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[items[0],items[0]]})).status,400);
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{...items[0],cbm:9}]})).status,409);
- assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{...items[0],seaRate:660}]})).status,409);
  const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items});
- assert.equal(f.total,1500);
- assert.equal(f.commission,70);
- assert.deepEqual(await ok('/facturas/por-facturar'),{total:0,labels:0});
- assert.deepEqual(await ok('/comisiones/estimadas'),{total:0,labels:0,byAdvisor:[]});
- const report=await ok('/comisiones');
- assert.equal(report.totals.pending,before.pending+70);
- const rows=report.items.filter(c=>c.invoiceId===f.id);
- assert.deepEqual(rows.map(c=>[c.advisorId,c.labelNumber,c.amount]),[['u3','LCL-2',20],['u2','LCL-1',50]]);
- assert.deepEqual((await ok('/comisiones',3)).items.filter(c=>c.invoiceId===f.id).map(c=>c.invoiceTotal),[400]);
- assert.equal((await ok('/facturas/'+f.id)).paid,0);
+ assert.equal(f.total,1500);assert.equal(f.commission,null);
+ const afterIssue=await mine();assert.equal(afterIssue.length,3);assert.deepEqual(afterIssue.map(c=>[c.id,c.amount]),issuedBefore.map(c=>[c.id,c.amount]));
  await ok('/facturas/'+f.id+'/anular',1,'POST');
- assert.deepEqual(await ok('/comisiones/estimadas'),{total:70,labels:2,byAdvisor:[asesoraUno,asesoraDos]});
- const ref=await ok('/facturas',1,'POST',{clientId:'c1',items});
- const issued=(await ok('/comisiones')).items.filter(c=>c.invoiceId===ref.id);
- await ok('/comisiones/pagar',1,'POST',{ids:[issued.find(c=>c.advisorId==='u3').id]});
- assert.equal((await req('/facturas/'+ref.id+'/anular',1,'POST')).status,409);
+ assert.deepEqual(await mine(),afterIssue);
+ await ok('/facturas',1,'POST',{clientId:'c1',items});assert.deepEqual(await mine(),afterIssue);
+ const pdf=await fetch(base+'/api/comisiones/recibo?asesora=u3');assert.equal(pdf.status,200);assert((await pdf.text()).startsWith('%PDF'));
+ await pool.query('UPDATE etiquetas SET cbm_real_china=0 WHERE id=$1',[fallback.id]);
+ assert.equal((await mine()).find(c=>c.labelId==='l'+fallback.id).status,'anulada');
+ await pool.query('UPDATE etiquetas SET cbm_real_china=2 WHERE id=$1',[fallback.id]);
+ assert.equal((await mine()).find(c=>c.labelId==='l'+fallback.id).id,issuedBefore.find(c=>c.labelId==='l'+fallback.id).id);
+ // La migración se puede repetir sin duplicar ni cambiar comisiones pagadas.
+ await billing.ensureSchema(pool);assert.deepEqual(await mine(),afterIssue);
+ // El registro tardío de recepción crea la comisión una sola vez y usa su fecha, no la factura.
+ await pool.query("UPDATE etiquetas SET cbm_real_china=.1,fecha_actualizacion='2027-01-02' WHERE id=$1",[packing.id]);
+ let received=(await mine()).find(c=>c.labelId==='l'+packing.id);assert.equal(received.amount,2.5);assert.equal(received.invoiceDate,'2027-01-02');
+ assert((await ok('/comisiones?mes=2027-01')).items.some(c=>c.id===received.id));
+ await Promise.all([pool.query('UPDATE etiquetas SET cbm_real_china=.2 WHERE id=$1',[packing.id]),pool.query('UPDATE etiquetas SET cbm_real_china=.2 WHERE id=$1',[packing.id])]);
+ assert.equal((await mine()).filter(c=>c.labelId==='l'+packing.id).length,1);
+ assert.equal((await mine()).find(c=>c.labelId==='l'+packing.id).amount,5);
+ await pool.query('DELETE FROM etiquetas WHERE id=$1',[packing.id]);
+ const archived=(await ok('/comisiones')).items.find(c=>c.id===received.id);assert.equal(archived.status,'anulada');assert.equal(archived.labelNumber,'LCL-SIN-RECIBIR');
+
 });
+
 test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
  const {chromium}=require('playwright'),browser=await chromium.launch({channel:process.env.TEST_BROWSER_CHANNEL||'msedge',headless:true});
  try{const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
@@ -184,7 +200,7 @@ test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y pe
  await pool.query('UPDATE etiquetas SET etiqueta_padre_id=$1 WHERE id=$2',[itemPend.id,itemEstim.id]);
  const issue = item => ok('/facturas',1,'POST',{clientId:'c'+a.id,items:[{labelId:'l'+item.id,description:'Prueba de cartera'}]});
  const pendiente=await issue(itemPend),pagada=await issue(itemPaid);
- const paid=(await ok('/comisiones')).items.find(x=>x.invoiceId===pagada.id);
+ const paid=(await ok('/comisiones')).items.find(x=>x.labelId==='l'+itemPaid.id);
  await ok('/comisiones/pagar',1,'POST',{ids:[paid.id]});
  const q='/admin/reassign-clients';
  const data={sourceAdvisorId:'u2',targetAdvisorIds:['u3'],clientIds:['c'+a.id]};
@@ -200,21 +216,21 @@ test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y pe
    assert.equal((await req(q,1,'POST',data)).status,500);
    assert.equal((await pool.query('SELECT asesora_id FROM clientes WHERE id=$1',[a.id])).rows[0].asesora_id,2);
    assert.equal((await pool.query('SELECT asesora_id FROM etiquetas WHERE id=$1',[itemEstim.id])).rows[0].asesora_id,2);
-   const orig=(await ok('/comisiones')).items.find(x=>x.invoiceId===pendiente.id);
+   const orig=(await ok('/comisiones')).items.find(x=>x.labelId==='l'+itemPend.id);
    assert.equal(orig.advisorId,'u2');
  } finally { await pool.query('ALTER TABLE historial DROP CONSTRAINT test_historial'); }
 
- assert.deepEqual(await ok(q,1,'POST',data),{ok:true,moved:1,synced:0,labels:4,commissions:1,distribution:{3:1}});
+ assert.deepEqual(await ok(q,1,'POST',data),{ok:true,moved:1,synced:0,labels:4,commissions:2,distribution:{3:1}});
  const labels=(await pool.query('SELECT id,asesora_id,etiqueta_padre_id FROM etiquetas WHERE id=ANY($1::int[]) ORDER BY id',
    [[itemPend.id,itemPaid.id,itemEstim.id,itemPacking.id,otro.id]])).rows;
  assert.deepEqual(labels.map(e=>e.asesora_id),[3,3,3,3,2]);
  assert.equal(labels[2].etiqueta_padre_id,itemPend.id);
  const all=(await ok('/comisiones')).items;
- assert.deepEqual(all.filter(c=>c.invoiceId===pendiente.id).map(c=>[c.advisorId,c.status,c.base,c.amount]),[['u3','pendiente',300,15]]);
- assert.deepEqual(all.filter(c=>c.invoiceId===pagada.id).map(c=>[c.advisorId,c.status,c.amount]),[['u2','pagada',7.5]]);
+ assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPend.id).map(c=>[c.advisorId,c.status,c.base,c.amount]),[['u3','pendiente',300,15]]);
+ assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPaid.id).map(c=>[c.advisorId,c.status,c.amount]),[['u2','pagada',7.5]]);
  assert.equal((await ok('/facturas/'+pendiente.id)).advisorId,'u2');
- assert.equal((await ok('/comisiones',2)).items.some(c=>c.invoiceId===pendiente.id),false);
- assert.equal((await ok('/comisiones',3)).items.some(c=>c.invoiceId===pendiente.id),true);
+ assert.equal((await ok('/comisiones',2)).items.some(c=>c.labelId==='l'+itemPend.id),false);
+ assert.equal((await ok('/comisiones',3)).items.some(c=>c.labelId==='l'+itemPend.id),true);
  assert.deepEqual((await ok('/facturas/pendientes/c'+a.id)).map(e=>e.number),['TR-EST']);
  const estim=(await ok('/comisiones/estimadas?asesora=u3')).byAdvisor.find(e=>e.advisorId==='u3');
  assert(estim?.estimated>=3); // .1 CBM real en China × 600 USD/CBM × 5%, no los 7 CBM del Packing List.
@@ -222,9 +238,9 @@ test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y pe
 
  // Simula el caso existente: el cliente ya pertenece a la nueva asesora, pero quedó una etiqueta antigua.
  await pool.query('UPDATE etiquetas SET asesora_id=2 WHERE id=$1',[itemEstim.id]);
- await pool.query('UPDATE comisiones SET asesora_id=2 WHERE factura_id=$1',[Number(pendiente.id.replace(/^f/,''))]);
+ await pool.query('UPDATE comisiones SET asesora_id=2 WHERE etiqueta_id=$1',[itemPend.id]);
  const sync={sourceAdvisorId:'u3',syncExisting:true,clientIds:['c'+a.id],targetAdvisorIds:[]};
- assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:1,commissions:1,distribution:{3:1}});
+ assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:1,commissions:2,distribution:{3:1}});
  assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:0,commissions:0,distribution:{3:1}});
  assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM historial WHERE registro_id=$1',[a.id])).rows[0].n,2);
 });

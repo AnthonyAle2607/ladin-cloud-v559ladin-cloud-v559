@@ -4,7 +4,7 @@
  * - Factura de servicios (formato «Factura_Servicios»): cliente, líneas con cajas / CBM / peso, tarifa de flete marítimo
  *   y terrestre, extra de despacho y total en USD. Se arma desde las etiquetas del cliente.
  * - Pagos: abonos por factura; el estado (pendiente / parcial / pagada) se deriva de lo abonado.
- * - Comisiones: se generan al emitir la factura con la regla vigente del asesor (o la global) y quedan guardadas con la
+ * - Comisiones LCL: se generan al registrar CBM real recibido, con 5% del flete por etiqueta. Se conserva la
  *   regla y la tasa usadas. El administrador puede cambiar reglas, recalcular las pendientes y marcarlas como pagadas.
  *
  * Permisos: solo el administrador crea, anula y registra pagos (así nadie se genera sus propias comisiones).
@@ -15,14 +15,12 @@ const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
 const fcl = require('./fcl');
 
-const TASA_LCL = 5;
 const REGLA_LCL = 'lcl_etiqueta';
 // La misma base monetaria, redondeada por etiqueta, alimenta las tres vistas y la factura.
 const FLETE_ETIQUETA_SQL = 'ROUND(e.cbm_real_china * e.tarifa_lcl_usd_cbm, 2)';
 const RECEPCION_FACTURABLE_SQL = `e.cbm_real_china > 0 AND e.tarifa_lcl_usd_cbm > 0 AND ${FLETE_ETIQUETA_SQL} > 0`;
 const NO_FACTURADA_SQL = `NOT EXISTS (SELECT 1 FROM factura_items i JOIN facturas f ON f.id=i.factura_id
   WHERE i.etiqueta_id=e.id AND f.estado<>'anulada')`;
-const comisionLcl = (flete) => Math.round(Math.round(flete * 100) * TASA_LCL / 100) / 100;
 const TARIFA_MARITIMA = 660; // USD por CBM, igual que el cotizador de la web
 const REGLAS = {
   porcentaje_total: 'Porcentaje sobre el total de la factura',
@@ -150,6 +148,7 @@ async function ensureSchema(db) {
   await db.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_comisiones_factura_sin_detalle ON comisiones(factura_id) WHERE factura_item_id IS NULL');
   await db.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_comisiones_detalle ON comisiones(factura_item_id) WHERE factura_item_id IS NOT NULL');
   await db.query('CREATE INDEX IF NOT EXISTS idx_comisiones_factura ON comisiones(factura_id)');
+  if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261210000000_comisiones_recepcion.sql'),'utf8'));
 }
 
 /* ---------- rutas ---------- */
@@ -187,7 +186,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   const pagoOut = (p) => ({ id: String(p.id), date: p.fecha, amount: Number(p.monto), method: p.metodo || '', reference: p.referencia || '', createdAt: iso(p.fecha_creacion) });
 
   const comisionOut = (c) => ({
-    id: String(c.id), invoiceId: String(c.factura_id), invoiceCode: c.factura_codigo, invoiceDate: c.fecha_factura, invoiceTotal: Number(c.factura_total),
+    id: String(c.id), invoiceId: c.factura_id ? String(c.factura_id) : '', source: c.origen, labelId: c.etiqueta_id ? 'l'+c.etiqueta_id : '', cbm: Number(c.cbm_recibido || 0), seaRate: Number(c.tarifa_cbm || 0), invoiceCode: c.factura_codigo || c.etiqueta_numero || 'Recepción', invoiceDate: c.fecha_factura, invoiceTotal: Number(c.factura_total),
     invoiceStatus: c.factura_estado, advisorId: c.asesora_id ? `u${c.asesora_id}` : '', advisorName: c.asesora_nombre || '',
     clientId: c.cliente_id ? `c${c.cliente_id}` : '', clientCode: c.codigo_cliente || '', clientName: [c.cliente_nombre, c.cliente_apellido].filter(Boolean).join(' '),
     base: Number(c.base), rule: c.regla, labelNumber: c.etiqueta_numero || '', ruleLabel: c.regla === REGLA_LCL ? 'LCL · 5% del flete por etiqueta' : fcl.isFcl(c.regla) ? 'FCL · '+fcl.TIPOS[c.regla.slice(4)] : REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
@@ -352,10 +351,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       const total = r2(items.reduce((s, i) => s + i.monto, 0));
       const asesores = new Set([...responsables.values()].filter(Boolean));
       const asesoraId = (asesores.size === 1 ? [...asesores][0] : cliente.asesora_id) || null;
-      // Las facturas manuales sin etiquetas y las operaciones FCL mantienen su flujo anterior.
-      const regla = !ids.length && asesoraId ? await reglaDe(tx, asesoraId) : null;
-      const comision = regla ? calcularComision(regla, items, total) : null;
-      let comisionTotal = comision?.monto ?? null;
+      // La factura no genera comisiones; LCL se devenga en la recepción de la etiqueta.
       const ins = await tx.query(
         `INSERT INTO facturas(cliente_id,asesora_id,fecha_factura,fecha_pedido,fecha_carga,fecha_estimada_llegada,direccion,metodo_envio,metodo_pago,modo_entrega,forma_declarar,otros_servicios,observaciones,total,creado_por)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
@@ -370,22 +366,10 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         const { rows: [detalle] } = await tx.query(
           `INSERT INTO factura_items(factura_id,etiqueta_id,descripcion,cajas,cbm,peso,tarifa_maritima,volumen_terrestre,tarifa_terrestre,extra,monto${conMonto ? ',monto_acordado' : ''})
            VALUES(${linea.map((_, idx) => '$' + (idx + 1)).join(',')}) RETURNING id`, linea);
-        const responsable = responsables.get(i.etiquetaId);
-        if (responsable) {
-          const base = i.fleteRecibido;
-          const monto = comisionLcl(base);
-          await tx.query('INSERT INTO comisiones(factura_id,factura_item_id,asesora_id,cliente_id,base,regla,tasa,monto) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
-            [id, detalle.id, responsable, clienteId, base, REGLA_LCL, TASA_LCL, monto]);
-          comisionTotal = r2((comisionTotal ?? 0) + monto);
-        }
-      }
-      if (comision) {
-        await tx.query('INSERT INTO comisiones(factura_id,asesora_id,cliente_id,base,regla,tasa,monto) VALUES($1,$2,$3,$4,$5,$6,$7)',
-          [id, asesoraId, clienteId, comision.base, regla.tipo, regla.valor, comision.monto]);
       }
       await tx.query('COMMIT');
       await logAction(req.user.id, `Factura ${codigo} emitida`, 'facturas', id, `Cliente ${cliente.codigo_cliente || cliente.nombre}, total $${total.toFixed(2)}.`);
-      res.status(201).json({ id: String(id), codigo, total, commission: comisionTotal });
+      res.status(201).json({ id: String(id), codigo, total, commission: null });
     } catch (e) {
       if (tx) await tx.query('ROLLBACK').catch(() => {});
       console.error(e);
@@ -405,10 +389,10 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       if(!f)return await reject(404,'Factura no encontrada');
       if(f.estado==='anulada')return await reject(409,'La factura ya está anulada');
       if(Number(f.pagado)>0)return await reject(409,'La factura tiene pagos registrados; elimínalos antes de anularla');
-      const c=(await tx.query('SELECT estado FROM comisiones WHERE factura_id=$1 AND estado=\'pagada\'',[f.id])).rows[0];
+      const c=(await tx.query('SELECT estado FROM comisiones WHERE factura_id=$1 AND origen<>\'almacen\' AND estado=\'pagada\'',[f.id])).rows[0];
       if(c?.estado==='pagada')return await reject(409,'La comisión de esta factura ya se pagó; no se puede anular');
       await tx.query("UPDATE facturas SET estado='anulada' WHERE id=$1",[f.id]);
-      await tx.query("UPDATE comisiones SET estado='anulada' WHERE factura_id=$1",[f.id]);
+      await tx.query("UPDATE comisiones SET estado='anulada' WHERE factura_id=$1 AND origen<>'almacen'",[f.id]);
       await tx.query('COMMIT');
       await logAction(req.user.id, 'Factura '+f.codigo+' anulada','facturas',f.id,'Sus servicios quedan libres para volver a facturarse.');
       res.json({ok:true});
@@ -571,43 +555,25 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
 
   /* ----- comisiones ----- */
 
-  // Proyección por etiqueta: no crea comisiones ni incluye operaciones FCL sin factura.
-  app.get('/api/comisiones/estimadas', auth, async (req, res) => {
+  // Alias compatible para clientes anteriores: devuelve el pendiente LCL real, sin condicionarlo a facturas.
+  app.get('/api/comisiones/estimadas', auth, async (req,res)=>{
     try {
-      const { params, origen } = etiquetasPorFacturar(req);
-      const admin = req.user.rol === 'admin';
-      const { rows } = await db.query(`SELECT ${FLETE_ETIQUETA_SQL} AS flete, COALESCE(e.asesora_id,c.asesora_id) AS asesora_id
-        ${admin ? ", (SELECT u.nombre FROM usuarios u WHERE u.id=COALESCE(e.asesora_id,c.asesora_id)) AS asesora_nombre" : ""}
-        ${origen} AND COALESCE(e.asesora_id,c.asesora_id) IS NOT NULL`, params);
-      let totalCentavos = 0, labels = 0;
-      const porAsesor = new Map();
-      for (const e of rows) {
-        const centavos = Math.round(comisionLcl(Number(e.flete)) * 100);
-        if (centavos <= 0) continue;
-        totalCentavos += centavos;
-        labels++;
-        if (admin) {
-          const advisorId = `u${e.asesora_id}`;
-          const a = porAsesor.get(advisorId) || { advisorId, advisorName: e.asesora_nombre || 'Asesor no disponible', centavos: 0 };
-          a.centavos += centavos;
-          porAsesor.set(advisorId, a);
-        }
-      }
-      const byAdvisor = [...porAsesor.values()]
-        .sort((a, b) => b.centavos - a.centavos || a.advisorName.localeCompare(b.advisorName, 'es'))
-        .map(({ centavos, ...a }) => ({ ...a, estimated: centavos / 100 }));
-      res.json({ total: totalCentavos / 100, labels, ...(admin ? { byAdvisor } : {}) });
-    } catch (e) {
-      console.error(e);
-      res.status(500).json({ error: 'No se pudo cargar la comisión estimada' });
-    }
+      const advisor=req.user.rol==='admin'?intId(req.query.asesora):req.user.id;
+      const params=[],filters=["m.origen='almacen'","m.estado='pendiente'"];
+      if(advisor){params.push(advisor);filters.push(`m.asesora_id=$${params.length}`);}
+      if(/^\d{4}-(0[1-9]|1[0-2])$/.test(String(req.query.mes||''))){params.push(req.query.mes);filters.push(`TO_CHAR(m.fecha_devengo,'YYYY-MM')=$${params.length}`);}
+      const rows=(await db.query(`SELECT m.asesora_id,u.nombre,m.monto FROM comisiones m LEFT JOIN usuarios u ON u.id=m.asesora_id WHERE ${filters.join(' AND ')}`,params)).rows;
+      const groups=new Map();
+      for(const m of rows){const key='u'+m.asesora_id,a=groups.get(key)||{advisorId:key,advisorName:m.nombre||'Asesor no disponible',estimated:0};a.estimated=r2(a.estimated+Number(m.monto));groups.set(key,a);}
+      res.json({total:r2(rows.reduce((s,m)=>s+Number(m.monto),0)),labels:rows.length,...(req.user.rol==='admin'?{byAdvisor:[...groups.values()].sort((a,b)=>b.estimated-a.estimated)}:{})});
+    }catch(e){console.error(e);res.status(500).json({error:'No se pudieron cargar las comisiones de almacén'});}
   });
 
 
-  const COMISION_SQL = `SELECT m.id,m.factura_id,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
-      f.codigo AS factura_codigo,TO_CHAR(f.fecha_factura,'YYYY-MM-DD') AS fecha_factura,f.total AS factura_total,f.estado AS factura_estado,
-      u.nombre AS asesora_nombre,c.nombre AS cliente_nombre,c.apellido AS cliente_apellido,c.codigo_cliente, e.numero AS etiqueta_numero
-    FROM comisiones m JOIN facturas f ON f.id=m.factura_id LEFT JOIN usuarios u ON u.id=m.asesora_id LEFT JOIN clientes c ON c.id=m.cliente_id
+  const COMISION_SQL = `SELECT m.id,m.factura_id,m.origen,m.etiqueta_id,m.cbm_recibido,m.tarifa_cbm,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
+      f.codigo AS factura_codigo,TO_CHAR(COALESCE(m.fecha_devengo,f.fecha_factura),'YYYY-MM-DD') AS fecha_factura,f.total AS factura_total,f.estado AS factura_estado,
+      u.nombre AS asesora_nombre,c.nombre AS cliente_nombre,c.apellido AS cliente_apellido,c.codigo_cliente, COALESCE(m.etiqueta_numero,e.numero) AS etiqueta_numero
+    FROM comisiones m LEFT JOIN facturas f ON f.id=m.factura_id LEFT JOIN usuarios u ON u.id=m.asesora_id LEFT JOIN clientes c ON c.id=m.cliente_id
     LEFT JOIN factura_items li ON li.id=m.factura_item_id LEFT JOIN etiquetas e ON e.id=li.etiqueta_id`;
 
   app.get('/api/comisiones', auth, async (req, res) => {
@@ -617,14 +583,14 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       const filtros = [], params = [];
       if (asesora) { params.push(asesora); filtros.push(`m.asesora_id=$${params.length}`); }
       if (['pendiente', 'pagada', 'anulada'].includes(req.query.estado)) { params.push(req.query.estado); filtros.push(`m.estado=$${params.length}`); }
-      // mes=YYYY-MM: solo las comisiones de facturas emitidas ese mes (sin mes, todas).
+      // LCL por fecha de recepción; facturas históricas y FCL por su fecha de emisión.
       const mes = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(req.query.mes || ''));
       if (mes) {
         const ultimo = new Date(Date.UTC(Number(mes[1]), Number(mes[2]), 0)).getUTCDate();
         params.push(`${mes[0]}-01`, `${mes[0]}-${String(ultimo).padStart(2, '0')}`);
-        filtros.push(`f.fecha_factura BETWEEN $${params.length - 1} AND $${params.length}`);
+        filtros.push(`COALESCE(m.fecha_devengo,f.fecha_factura) BETWEEN $${params.length - 1} AND $${params.length}`);
       }
-      const rows = (await db.query(`${COMISION_SQL} ${filtros.length ? 'WHERE ' + filtros.join(' AND ') : ''} ORDER BY m.id DESC LIMIT 1000`, params)).rows.map(comisionOut);
+      const rows = (await db.query(`${COMISION_SQL} ${filtros.length ? 'WHERE ' + filtros.join(' AND ') : ''} ORDER BY m.id DESC`, params)).rows.map(comisionOut);
       if (!admin) for (const c of rows) if (c.rule === REGLA_LCL) c.invoiceTotal = c.base;
       const vigentes = rows.filter((c) => c.status !== 'anulada');
       const suma = (arr) => r2(arr.reduce((s, c) => s + c.amount, 0));
@@ -632,12 +598,12 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       for (const c of vigentes) {
         const k = c.clientId || 'sin';
         const a = porCliente.get(k) || { clientId: c.clientId, clientCode: c.clientCode, clientName: c.clientName, invoices: 0, billed: 0, generated: 0, pending: 0, paid: 0 };
-        if (!facturasContadas.has(c.invoiceId)) {
+        if (c.invoiceId && !facturasContadas.has(c.invoiceId)) {
           a.invoices++;
           if (!asesora || c.rule !== REGLA_LCL) a.billed = r2(a.billed + c.invoiceTotal);
           facturasContadas.add(c.invoiceId);
         }
-        if (asesora && c.rule === REGLA_LCL) a.billed = r2(a.billed + c.base);
+        if (c.invoiceId && asesora && c.rule === REGLA_LCL) a.billed = r2(a.billed + c.base);
         a.generated = r2(a.generated + c.amount);
         if (c.status === 'pagada') a.paid = r2(a.paid + c.amount); else a.pending = r2(a.pending + c.amount);
         porCliente.set(k, a);
@@ -745,7 +711,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       tx=await db.connect();await tx.query('BEGIN');
       const invoices=(await tx.query('SELECT DISTINCT factura_id FROM comisiones WHERE id=ANY($1::int[]) ORDER BY factura_id',[ids])).rows;
       for(const f of invoices)await tx.query('UPDATE facturas SET pagado=pagado WHERE id=$1',[f.factura_id]);
-      const r=await tx.query("UPDATE comisiones SET estado='pagada',fecha_pago=$1,pagado_por=$2 WHERE estado='pendiente' AND id=ANY($3::int[]) AND EXISTS(SELECT 1 FROM facturas f WHERE f.id=comisiones.factura_id AND f.estado='emitida')",[dia,req.user.id,ids]);
+      const r=await tx.query("UPDATE comisiones SET estado='pagada',fecha_pago=$1,pagado_por=$2 WHERE estado='pendiente' AND id=ANY($3::int[]) AND (origen='almacen' OR EXISTS(SELECT 1 FROM facturas f WHERE f.id=comisiones.factura_id AND f.estado='emitida'))",[dia,req.user.id,ids]);
       await tx.query('COMMIT');
       await logAction(req.user.id,'Comisiones pagadas','comisiones',0,r.rowCount+' comisión(es) marcadas como pagadas el '+dia+'.');
       res.json({ok:true,paid:r.rowCount});
@@ -782,7 +748,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       doc.font('Helvetica-Bold').text('Emitido: ', 40, y, { continued: true }).font('Helvetica').text(new Date().toISOString().slice(0, 10));
       y += 28;
 
-      const cols = [[40, 62, 'Fecha pago'], [102, 78, 'Factura'], [180, 150, 'Cliente'], [330, 70, 'Base'], [400, 80, 'Regla'], [480, 75, 'Comisión']];
+      const cols = [[40, 62, 'Fecha pago'], [102, 78, 'Referencia'], [180, 150, 'Cliente'], [330, 70, 'Base'], [400, 80, 'Regla'], [480, 75, 'Comisión']];
       doc.rect(40, y, 515, 18).fill('#001E52');
       doc.fillColor('#f2f5fa').font('Helvetica-Bold').fontSize(8.5);
       cols.forEach(([x, w, t]) => doc.text(t, x + 3, y + 5, { width: w - 6 }));
