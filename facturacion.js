@@ -192,7 +192,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     clientId: c.cliente_id ? `c${c.cliente_id}` : '', clientCode: c.codigo_cliente || '', clientName: [c.cliente_nombre, c.cliente_apellido].filter(Boolean).join(' '),
     costBase: c.costo_base_cbm == null ? null : Number(c.costo_base_cbm), base: Number(c.base), rule: c.regla, labelNumber: c.etiqueta_numero || '', ruleLabel: c.regla === REGLA_LCL ? (c.costo_base_cbm == null ? 'LCL · 5% del flete por etiqueta (histórica)' : 'LCL · 5% del margen sobre $480/m³') : fcl.isFcl(c.regla) ? 'FCL · '+fcl.TIPOS[c.regla.slice(4)] : REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
     status: c.estado, paidDate: c.fecha_pago || '',
-    category: fcl.isFcl(c.regla) ? 'fcl' : 'general', components: fcl.componentes(c.regla),
+    category: fcl.isFcl(c.regla) ? 'fcl' : 'general', components: fcl.componentes(c.regla,c),
   });
 
   async function cargarFactura(id, user) {
@@ -571,10 +571,10 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   });
 
 
-  const COMISION_SQL = `SELECT m.id,m.factura_id,m.origen,m.etiqueta_id,m.cbm_recibido,m.tarifa_cbm,m.costo_base_cbm,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
+  const COMISION_SQL = `SELECT fe.comision_carga,fe.comision_nacionalizacion,m.id,m.factura_id,m.origen,m.etiqueta_id,m.cbm_recibido,m.tarifa_cbm,m.costo_base_cbm,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
       f.codigo AS factura_codigo,TO_CHAR(COALESCE(m.fecha_devengo,f.fecha_factura),'YYYY-MM-DD') AS fecha_factura,f.total AS factura_total,f.estado AS factura_estado,
       u.nombre AS asesora_nombre,c.nombre AS cliente_nombre,c.apellido AS cliente_apellido,c.codigo_cliente, COALESCE(m.etiqueta_numero,e.numero) AS etiqueta_numero
-    FROM comisiones m LEFT JOIN facturas f ON f.id=m.factura_id LEFT JOIN usuarios u ON u.id=m.asesora_id LEFT JOIN clientes c ON c.id=m.cliente_id
+    FROM comisiones m LEFT JOIN fcl_emisiones fe ON fe.factura_id=m.factura_id LEFT JOIN facturas f ON f.id=m.factura_id LEFT JOIN usuarios u ON u.id=m.asesora_id LEFT JOIN clientes c ON c.id=m.cliente_id
     LEFT JOIN factura_items li ON li.id=m.factura_item_id LEFT JOIN etiquetas e ON e.id=li.etiqueta_id`;
 
   app.get('/api/comisiones', auth, async (req, res) => {
@@ -627,7 +627,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         byType: ['general','fcl_carga','fcl_nacionalizacion'].map(type=>{
           const parts=vigentes.flatMap(c=>(c.category==='fcl'?c.components:[{type:'general',amount:c.amount}]).filter(p=>p.type===type).map(p=>({...p,status:c.status})));
           const sum=state=>r2(parts.filter(p=>!state||p.status===state).reduce((n,p)=>n+p.amount,0));
-          return {type,label:{general:'Comisiones generales',fcl_carga:'FCL · carga',fcl_nacionalizacion:'FCL · nacionalización'}[type],generated:sum(),pending:sum('pendiente'),paid:sum('pagada')};
+          return {type,label:{general:'Comisiones generales',fcl_carga:'FCL · carga',fcl_nacionalizacion:'FCL · agenciamiento'}[type],generated:sum(),pending:sum('pendiente'),paid:sum('pagada')};
         }),
         rules: REGLAS,
       });

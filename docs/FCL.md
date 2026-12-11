@@ -1,6 +1,6 @@
-# Nacionalización FCL
+# Agenciamiento FCL
 
-El panel incorpora **Nacionalización FCL** con cliente, asesor y código, contenedor, ETA, destino, servicio y observaciones. La operación es independiente de los shipping marks y de su CBM.
+El panel incorpora **Agenciamiento FCL** con cliente, asesor y código, contenedor, ETA, destino, servicio y observaciones. La operación es independiente de los shipping marks y de su CBM.
 
 ## Flujo y permisos
 
@@ -10,17 +10,17 @@ El panel incorpora **Nacionalización FCL** con cliente, asesor y código, conte
 4. Desde el detalle, **Emitir factura** pide fecha y precio al cliente por cada servicio elegido. Los importes deben ser positivos, con hasta dos decimales. No son el monto de la comisión.
 5. Se emite una factura por operación, con una línea por servicio, y una comisión fija pendiente de pago:
 
-| Servicio | Comisión carga | Comisión nacionalización | Total |
+| Servicio | Comisión carga | Comisión agenciamiento | Total |
 |---|---:|---:|---:|
-| Solo carga | $100 | $0 | $100 |
-| Nacionalización | $0 | $50 | $50 |
-| Ambos | $100 | $50 | $150 |
+| Solo carga | $50 | $0 | $50 |
+| Agenciamiento | $0 | $100 | $100 |
+| Ambos | $50 | $100 | $150 |
 
 La factura aparece en Facturación y conserva los mecanismos existentes de PDF, pagos y saldos. Sigue siendo la factura interna: no se añadió homologación con imprenta/SENIAT ni notas de crédito/débito.
 
 ## Reportes e integridad
 
-- Comisiones incluye un desglose de generales, FCL carga y FCL nacionalización. «Ambos» contribuye $100 y $50, sin contar dos veces la factura en los totales por cliente.
+- Comisiones incluye un desglose de generales, FCL carga y FCL agenciamiento. «Ambos» contribuye $50 por carga y $100 por agenciamiento, sin contar dos veces la factura en los totales por cliente.
 - La tabla de detalle indica comisión fija por operación, el CSV separa los conceptos y el recibo PDF incluye el desglose. Los filtros existentes de asesor, estado y período también aplican.
 - Las reglas generales y el botón de recalcular pendientes excluyen FCL. La comisión fija se calcula en el servidor; el formulario no puede sobrescribirla.
 - Factura, líneas, comisión, vínculo FCL e historial se guardan en una sola transacción. El bloqueo de operación y el índice único de emisión vigente impiden duplicados concurrentes.
@@ -34,8 +34,10 @@ La factura aparece en Facturación y conserva los mecanismos existentes de PDF, 
 
 - Requiere PostgreSQL y el esquema de facturación existente. Aplicar `supabase/migrations/20261204010000_fcl.sql` antes de desplegar backend y panel juntos. La migración es aditiva e idempotente, activa RLS sin políticas públicas y añade el trigger que libera una operación cuando se anula su factura.
 - En servidor Node nativo se incluye en `ensureSchema`; en Vercel se aplica mediante el flujo de migraciones, sin ejecutar el seed contra producción. No necesita un cron nuevo.
-- Antes del despliegue: respaldo, migración, comprobación con cuentas de administración/operaciones/asesor y una factura de prueba en entorno de pruebas. Los cambios locales no se han desplegado.
+- Antes del despliegue: respaldo, migración, comprobación con cuentas de administración/operaciones/asesor y una factura de prueba en entorno de pruebas.
 - Para revertir la interfaz, conservar las tablas y el trigger. No volver a un backend que recalcule todas las comisiones sin excluir FCL, pues alteraría sus importes fijos.
+
+La corrección de tarifas usa `20261211010000_comisiones_fcl_corregidas.sql`: actualiza solo pendientes de facturas vigentes y preserva pagadas y anuladas. El código interno `nacionalizacion` se mantiene por compatibilidad; su nombre visible es Agenciamiento.
 
 ## API y pruebas
 

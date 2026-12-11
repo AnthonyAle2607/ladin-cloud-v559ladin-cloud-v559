@@ -48,7 +48,8 @@ test('alta FCL y permisos sin comisión anticipada',async()=>{
  assert.equal((await ok('/fcl',3)).length,0);assert.equal((await req('/fcl/'+ops.carga.id,3)).status,403);
  assert.equal((await req('/fcl/'+ops.carga.id+'/facturar',4,'POST',invoice())).status,403);
 });
-test('comisiones exactas 100/50/150 al facturar, precio independiente y asesor histórico',async()=>{
+test('comisiones exactas 50/100/150 al facturar, precio independiente y asesor histórico',async()=>{
+ assert.deepEqual(fcl.TARIFAS,{carga:50,nacionalizacion:100,ambos:150});
  await pool.query('UPDATE clientes SET asesora_id=3 WHERE id=1');
  for(const [type,op] of Object.entries(ops)){
   const b=invoice();invoices[type]=await ok('/fcl/'+op.id+'/facturar',1,'POST',b);
@@ -98,7 +99,7 @@ test('reportes desglosados, recálculo excluye FCL y conserva comisión general'
  assert.equal(Number((await pool.query('SELECT monto FROM comisiones WHERE factura_id=$1',[generic.id])).rows[0].monto),40);
  const report=await ok('/comisiones');assert(report.byType.some(t=>t.type==='fcl_carga'&&t.generated>0));assert(report.byType.some(t=>t.type==='fcl_nacionalizacion'&&t.generated>0));
  assert.equal(report.byType.reduce((n,t)=>n+t.generated,0),report.totals.generated);
- const combined=report.items.find(c=>c.invoiceId===invoices.ambos.id);assert.deepEqual(combined.components.map(p=>p.amount),[100,50]);
+ const combined=report.items.find(c=>c.invoiceId===invoices.ambos.id);assert.deepEqual(combined.components.map(p=>p.amount),[50,100]);
  const own=await ok('/comisiones?asesora=u3',2);assert(own.items.every(c=>c.advisorId==='u2'));
 });
 test('anulación y reemisión conservan historial y comisiones pagadas',async()=>{
@@ -184,9 +185,9 @@ test('UI real: crear, facturar ambos, reportar y vista móvil',async()=>{
   await page.waitForFunction(()=>document.querySelector('#fclRoot tbody tr .rt-pill')?.textContent==='Facturada');
   const dir=path.join(__dirname,'../scratch/fcl');fs.mkdirSync(dir,{recursive:true});await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:path.join(dir,'panel-escritorio.png'),fullPage:true});
   await page.setViewportSize({width:390,height:844});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await page.screenshot({path:path.join(dir,'panel-movil.png'),fullPage:true});
-  await page.evaluate(()=>{currentView='commissions';renderView();});await page.waitForSelector('#comExport');assert((await page.locator('#page').innerText()).includes('FCL · nacionalización'));
+  await page.evaluate(()=>{currentView='commissions';renderView();});await page.waitForSelector('#comExport');assert((await page.locator('#page').innerText()).includes('FCL · agenciamiento'));
   const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#comExport').click()]);
-  const csv=fs.readFileSync(await download.path(),'utf8');assert(csv.includes('FCL · carga'));assert(csv.includes('FCL · nacionalización'));
+  const csv=fs.readFileSync(await download.path(),'utf8');assert(csv.includes('FCL · carga'));assert(csv.includes('FCL · agenciamiento'));
   await page.setExtraHTTPHeaders({'x-test-user':'4'});await page.evaluate(async()=>{session={userId:'u4',token:'test'};await loadRemote();mount();currentView='fcl';renderView();});await page.waitForSelector('#fclRoot');await page.locator('[data-fcl-view]').first().click();assert.equal(await page.locator('#fcBill').count(),0);
   assert.deepEqual(errors,[]);
  }finally{await browser.close();}
@@ -270,4 +271,28 @@ test('margen LCL: ejemplos del audio, migración de pendientes e historial pagad
  const report=await ok('/comisiones');
  assert.match(report.items.find(c=>c.labelId==='l'+ids[0]).ruleLabel,/margen/);
  assert.match(report.items.find(c=>c.labelId==='l'+ids[1]).ruleLabel,/histórica/);
+});
+
+test('corrección FCL migra pendientes y preserva pagos, LCL y reintentos históricos',async()=>{
+ const pending=await ok('/fcl',1,'POST',payload('nacionalizacion'));
+ const pf=await ok('/fcl/'+pending.id+'/facturar',1,'POST',invoice());
+ const paid=await ok('/fcl',1,'POST',payload('carga')),body=invoice();
+ const hf=await ok('/fcl/'+paid.id+'/facturar',1,'POST',body);
+ await pool.query('UPDATE fcl_emisiones SET comision_nacionalizacion=50 WHERE factura_id=$1',[pf.id]);
+ await pool.query('UPDATE comisiones SET tasa=50,monto=50 WHERE factura_id=$1',[pf.id]);
+ await pool.query('UPDATE fcl_emisiones SET comision_carga=100 WHERE factura_id=$1',[hf.id]);
+ await pool.query('UPDATE comisiones SET tasa=100,monto=100 WHERE factura_id=$1',[hf.id]);
+ const cid=(await pool.query('SELECT id FROM comisiones WHERE factura_id=$1',[hf.id])).rows[0].id;
+ await ok('/comisiones/pagar',1,'POST',{ids:[cid]});
+ const untouched="SELECT * FROM comisiones WHERE estado<>'pendiente' OR regla NOT LIKE 'fcl_%' ORDER BY id";
+ const before=(await pool.query(untouched)).rows;
+ const migration=fs.readFileSync(path.join(__dirname,'../supabase/migrations/20261211010000_comisiones_fcl_corregidas.sql'),'utf8');
+ await pool.query(migration);await pool.query(migration);
+ assert.deepEqual((await pool.query(untouched)).rows,before);
+ const report=await ok('/comisiones');
+ assert.equal(report.items.find(c=>c.invoiceId===pf.id).amount,100);
+ assert.deepEqual(report.items.find(c=>c.invoiceId===pf.id).components.map(c=>c.amount),[100]);
+ assert.deepEqual(report.items.find(c=>c.invoiceId===hf.id).components.map(c=>c.amount),[100]);
+ assert.equal((await ok('/fcl/'+paid.id+'/facturar',1,'POST',body)).commission,100);
+ assert.equal((await ok('/fcl/'+paid.id)).operacion.comision,100);
 });
