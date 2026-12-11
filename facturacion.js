@@ -4,7 +4,7 @@
  * - Factura de servicios (formato «Factura_Servicios»): cliente, líneas con cajas / CBM / peso, tarifa de flete marítimo
  *   y terrestre, extra de despacho y total en USD. Se arma desde las etiquetas del cliente.
  * - Pagos: abonos por factura; el estado (pendiente / parcial / pagada) se deriva de lo abonado.
- * - Comisiones LCL: se generan al registrar CBM real recibido, con 5% del flete por etiqueta. Se conserva la
+ * - Comisiones LCL: se generan al registrar CBM real recibido, con 5% del margen sobre $480/CBM por etiqueta. Se conserva la
  *   regla y la tasa usadas. El administrador puede cambiar reglas, recalcular las pendientes y marcarlas como pagadas.
  *
  * Permisos: solo el administrador crea, anula y registra pagos (así nadie se genera sus propias comisiones).
@@ -149,6 +149,7 @@ async function ensureSchema(db) {
   await db.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_comisiones_detalle ON comisiones(factura_item_id) WHERE factura_item_id IS NOT NULL');
   await db.query('CREATE INDEX IF NOT EXISTS idx_comisiones_factura ON comisiones(factura_id)');
   if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261210000000_comisiones_recepcion.sql'),'utf8'));
+  if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261211000000_comisiones_margen_lcl.sql'),'utf8'));
 }
 
 /* ---------- rutas ---------- */
@@ -189,7 +190,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     id: String(c.id), invoiceId: c.factura_id ? String(c.factura_id) : '', source: c.origen, labelId: c.etiqueta_id ? 'l'+c.etiqueta_id : '', cbm: Number(c.cbm_recibido || 0), seaRate: Number(c.tarifa_cbm || 0), invoiceCode: c.factura_codigo || c.etiqueta_numero || 'Recepción', invoiceDate: c.fecha_factura, invoiceTotal: Number(c.factura_total),
     invoiceStatus: c.factura_estado, advisorId: c.asesora_id ? `u${c.asesora_id}` : '', advisorName: c.asesora_nombre || '',
     clientId: c.cliente_id ? `c${c.cliente_id}` : '', clientCode: c.codigo_cliente || '', clientName: [c.cliente_nombre, c.cliente_apellido].filter(Boolean).join(' '),
-    base: Number(c.base), rule: c.regla, labelNumber: c.etiqueta_numero || '', ruleLabel: c.regla === REGLA_LCL ? 'LCL · 5% del flete por etiqueta' : fcl.isFcl(c.regla) ? 'FCL · '+fcl.TIPOS[c.regla.slice(4)] : REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
+    costBase: c.costo_base_cbm == null ? null : Number(c.costo_base_cbm), base: Number(c.base), rule: c.regla, labelNumber: c.etiqueta_numero || '', ruleLabel: c.regla === REGLA_LCL ? (c.costo_base_cbm == null ? 'LCL · 5% del flete por etiqueta (histórica)' : 'LCL · 5% del margen sobre $480/m³') : fcl.isFcl(c.regla) ? 'FCL · '+fcl.TIPOS[c.regla.slice(4)] : REGLAS[c.regla] || c.regla, rate: Number(c.tasa), amount: Number(c.monto),
     status: c.estado, paidDate: c.fecha_pago || '',
     category: fcl.isFcl(c.regla) ? 'fcl' : 'general', components: fcl.componentes(c.regla),
   });
@@ -570,7 +571,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   });
 
 
-  const COMISION_SQL = `SELECT m.id,m.factura_id,m.origen,m.etiqueta_id,m.cbm_recibido,m.tarifa_cbm,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
+  const COMISION_SQL = `SELECT m.id,m.factura_id,m.origen,m.etiqueta_id,m.cbm_recibido,m.tarifa_cbm,m.costo_base_cbm,m.asesora_id,m.cliente_id,m.base,m.regla,m.tasa,m.monto,m.estado,TO_CHAR(m.fecha_pago,'YYYY-MM-DD') AS fecha_pago,
       f.codigo AS factura_codigo,TO_CHAR(COALESCE(m.fecha_devengo,f.fecha_factura),'YYYY-MM-DD') AS fecha_factura,f.total AS factura_total,f.estado AS factura_estado,
       u.nombre AS asesora_nombre,c.nombre AS cliente_nombre,c.apellido AS cliente_apellido,c.codigo_cliente, COALESCE(m.etiqueta_numero,e.numero) AS etiqueta_numero
     FROM comisiones m LEFT JOIN facturas f ON f.id=m.factura_id LEFT JOIN usuarios u ON u.id=m.asesora_id LEFT JOIN clientes c ON c.id=m.cliente_id
@@ -591,7 +592,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         filtros.push(`COALESCE(m.fecha_devengo,f.fecha_factura) BETWEEN $${params.length - 1} AND $${params.length}`);
       }
       const rows = (await db.query(`${COMISION_SQL} ${filtros.length ? 'WHERE ' + filtros.join(' AND ') : ''} ORDER BY m.id DESC`, params)).rows.map(comisionOut);
-      if (!admin) for (const c of rows) if (c.rule === REGLA_LCL) c.invoiceTotal = c.base;
+      if (!admin) for (const c of rows) if (c.rule === REGLA_LCL) c.invoiceTotal = c.costBase == null ? c.base : r2(c.cbm*c.seaRate);
       const vigentes = rows.filter((c) => c.status !== 'anulada');
       const suma = (arr) => r2(arr.reduce((s, c) => s + c.amount, 0));
       const porCliente = new Map(), facturasContadas = new Set();
@@ -603,7 +604,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
           if (!asesora || c.rule !== REGLA_LCL) a.billed = r2(a.billed + c.invoiceTotal);
           facturasContadas.add(c.invoiceId);
         }
-        if (c.invoiceId && asesora && c.rule === REGLA_LCL) a.billed = r2(a.billed + c.base);
+        if (c.invoiceId && asesora && c.rule === REGLA_LCL) a.billed = r2(a.billed + c.invoiceTotal);
         a.generated = r2(a.generated + c.amount);
         if (c.status === 'pagada') a.paid = r2(a.paid + c.amount); else a.pending = r2(a.pending + c.amount);
         porCliente.set(k, a);
@@ -756,7 +757,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       doc.fillColor('#001E52').font('Helvetica').fontSize(9);
       for (const c of filas) {
         if (y > 700) { doc.addPage(); y = 40; }
-        const regla = c.rule === REGLA_LCL ? 'LCL 5%' : fcl.isFcl(c.rule) ? 'FCL fijo' : c.rule === 'fijo_cbm' ? `${usd(c.rate)}/CBM` : `${c.rate}% ${c.rule === 'porcentaje_flete' ? 'flete' : 'total'}`;
+        const regla = c.rule === REGLA_LCL ? (c.costBase == null ? 'LCL 5% flete' : 'LCL 5% margen') : fcl.isFcl(c.rule) ? 'FCL fijo' : c.rule === 'fijo_cbm' ? `${usd(c.rate)}/CBM` : `${c.rate}% ${c.rule === 'porcentaje_flete' ? 'flete' : 'total'}`;
         const fila = [c.paidDate, c.invoiceCode, `${c.clientCode ? c.clientCode + ' · ' : ''}${c.clientName}`, fcl.isFcl(c.rule) ? '1 operación' : c.rule === 'fijo_cbm' ? `${c.base} CBM` : usd(c.base), regla, usd(c.amount)];
         cols.forEach(([x, w], k) => doc.text(fila[k], x + 3, y + 4, { width: w - 6, ellipsis: true, lineBreak: false }));
         y += 18;

@@ -67,3 +67,5 @@ Despliega y abre el dominio de Vercel: debe aparecer la pantalla de acceso. En *
 | **«El servidor no pudo arrancar. Revisa los registros…»** | La función cargó con configuración completa pero falló al iniciar. En *Deployments → Functions → Runtime Logs* aparece `❌ No se pudo cargar el servidor:` con el detalle. |
 | **«Servicio no disponible, intenta de nuevo»** (503) | No se pudo conectar a la base. Revisa `DATABASE_URL` (debe ser la del pooler, puerto 6543) y la contraseña. |
 | `FUNCTION_INVOCATION_FAILED` | Era lo que pasaba cuando faltaba una variable y la función se caía sin mensaje. Con esta versión ya no debería salir; si sale, la causa quedó en *Runtime Logs*. |
+
+Actualización de margen LCL: aplicar `supabase/migrations/20261211000000_comisiones_margen_lcl.sql` después de la migración de recepción. Calcula 5 % × CBM recibido × (tarifa de venta − $480), con tarifa de respaldo $660. Solo recalcula las comisiones LCL pendientes y conserva pagos históricos y FCL.

@@ -424,7 +424,7 @@
     if (!vigente()) return;
 
     const t = datos.totals;
-    const textoRegla = (tipo, valor, base) => (tipo === 'lcl_etiqueta' ? 'LCL · 5% del flete por etiqueta' : tipo.startsWith('fcl_') ? ({fcl_carga:'FCL · carga: $100',fcl_nacionalizacion:'FCL · nacionalización: $50',fcl_ambos:'FCL · carga $100 + nacionalización $50'}[tipo]) : tipo === 'fijo_cbm' ? `${usd(valor)} por CBM`
+    const textoRegla = (tipo, valor, base, costoBase = null) => (tipo === 'lcl_etiqueta' ? (costoBase == null ? 'LCL · 5% del flete (histórica)' : 'LCL · 5% del margen sobre $480/m³') : tipo.startsWith('fcl_') ? ({fcl_carga:'FCL · carga: $100',fcl_nacionalizacion:'FCL · nacionalización: $50',fcl_ambos:'FCL · carga $100 + nacionalización $50'}[tipo]) : tipo === 'fijo_cbm' ? `${usd(valor)} por CBM`
       : tipo === 'porcentaje_tarifa_base' ? `${valor} % de una tarifa base${base ? ` de ${usd(base)}` : ''} por CBM`
       : `${valor} % ${tipo === 'porcentaje_flete' ? 'del flete marítimo' : 'del total de la factura'}`);
     const asesoras = db.users.filter((u) => u.role === 'asesora' && u.active);
@@ -434,7 +434,7 @@
       <div class="fx-kpi"><span>Pendientes de pago</span><b>${usd(t.pending)}</b></div>
       <div class="fx-kpi"><span>Pagadas</span><b>${usd(t.paid)}</b></div></div>`;
 
-    const reglaAsesor = !admin ? '<div class="fx-box"><h3>Comisión por recepción LCL</h3><p>5 % × m³ reales recibidos × tarifa por m³. Si la etiqueta no tiene tarifa propia se usan $660/m³. Se genera al registrar la recepción, sin esperar a la factura.</p></div>' : '';
+    const reglaAsesor = !admin ? '<div class="fx-box"><h3>Comisión por recepción LCL</h3><p>5 % × m³ reales recibidos × (precio de venta por m³ − $480). Si la etiqueta no tiene tarifa propia se usan $660/m³. Se genera al registrar la recepción, sin esperar a la factura.</p></div>' : '';
 
     const porCliente = `<div class="card section"><h3 style="margin-top:0">${admin ? 'Por cliente' : 'Mis comisiones por cliente'}</h3><div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Cliente</th><th class="fx-num">Facturas</th><th class="fx-num">Facturado</th><th class="fx-num">Comisión generada</th><th class="fx-num">Pendiente</th><th class="fx-num">Pagada</th></tr></thead><tbody>
       ${datos.byClient.length ? datos.byClient.map((c) => `<tr><td><span class="code-pill">${esc(c.clientCode || '—')}</span> <b>${esc(c.clientName || 'Sin cliente')}</b></td><td class="fx-num">${c.invoices}</td><td class="fx-num">${usd(c.billed)}</td><td class="fx-num"><b>${usd(c.generated)}</b></td><td class="fx-num">${usd(c.pending)}</td><td class="fx-num">${usd(c.paid)}</td></tr>`).join('') : '<tr><td colspan="6"><div class="empty compact">Aún no hay comisiones generadas.</div></td></tr>'}
@@ -456,13 +456,13 @@
         || '<tr><td colspan="5"><div class="empty compact">No hay asesores con este filtro.</div></td></tr>';
     }
     const porAsesor = admin ? `<div class="card section"><h3 style="margin-top:0">Comisiones por asesor</h3>
-      <p class="fx-muted">LCL genera una comisión al registrar m³ reales recibidos en almacén: 5 % × m³ × tarifa de la etiqueta. Si no tiene tarifa propia se usan $660/m³. Facturar no genera otra comisión.</p>
+      <p class="fx-muted">LCL genera una comisión al registrar m³ reales recibidos en almacén: 5 % × m³ × (precio de venta por m³ − $480). Si no tiene tarifa propia se usan $660/m³. Facturar no genera otra comisión.</p>
       <div class="table-wrap fx-scroll"><table class="table"><thead><tr><th>Asesor</th><th class="fx-num">Generada</th><th class="fx-num">Pendiente de pago</th><th class="fx-num">Pagada</th><th></th></tr></thead><tbody id="comFilasAsesor">${filasPorAsesor()}</tbody></table></div></div>` : '';
 
     const reglasHtml = admin ? (() => {
       const propias = new Map(reglas.advisors.map((r) => [r.advisorId, r]));
       return `<div class="fx-box"><h3>Reglas de comisión</h3>
-        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> las comisiones generales históricas no tienen una regla configurada. LCL usa su 5 % fijo.</span> ' : ''}LCL: 5% del flete realmente recibido por etiqueta para su asesora, sin extras. Las reglas editables solo recalculan comisiones generales históricas; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
+        <p class="fx-muted" style="margin:0 0 8px">${reglas.global.unset ? '<span class="fx-warn"><b>Sin definir:</b> las comisiones generales históricas no tienen una regla configurada. LCL usa su 5 % fijo.</span> ' : ''}LCL: 5 % del margen sobre $480/m³ de costo. El precio de venta incluye los extras que formen parte de la tarifa final por m³. Sin ganancia, la comisión es $0. Las reglas editables solo recalculan comisiones generales históricas; FCL conserva carga $100, nacionalización $50 y ambos $150.</p>
         <div class="fx-rule-row"><span><b>Global:</b> ${esc(textoRegla(reglas.global.type, reglas.global.value, reglas.global.baseRate))}</span><button class="btn btn-secondary btn-sm" data-regla="">Cambiar</button></div>
         ${asesoras.map((u) => { const r = propias.get(u.id); return `<div class="fx-rule-row"><span>${esc(u.name)}${u.advisorCode ? ` <span class="code-pill">${esc(u.advisorCode)}</span>` : ''}: ${r ? esc(textoRegla(r.type, r.value, r.baseRate || reglas.global.baseRate)) : '<span class="fx-muted">usa la global</span>'}</span><button class="btn btn-secondary btn-sm" data-regla="${esc(u.id)}">${r ? 'Cambiar' : 'Regla propia'}</button></div>`; }).join('')}
         <div class="row" style="margin-top:10px"><button class="btn btn-secondary btn-sm" id="comRecalcular">Recalcular pendientes generales (no LCL ni FCL)</button></div></div>`;
@@ -475,7 +475,7 @@
       ${admin ? '<button class="btn btn-primary btn-sm" id="comPagar">Marcar seleccionadas como pagadas</button>' : ''}</div>`;
 
     const detalle = `<div class="card section"><div class="table-wrap fx-scroll"><table class="table"><thead><tr>${admin ? '<th></th>' : ''}<th>Referencia</th><th>Fecha de comisión</th><th>Cliente</th>${admin ? '<th>Asesor</th>' : ''}<th class="fx-num">Base</th><th>Regla</th><th class="fx-num">Comisión</th><th>Estado</th></tr></thead><tbody>
-      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.source === 'almacen' ? `<br><small class="fx-muted">${c.cbm} m³ × ${usd(c.seaRate)}/m³</small>` : ''}${c.labelNumber && c.invoiceId ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
+      ${datos.items.length ? datos.items.map((c) => `<tr>${admin ? `<td>${c.status === 'pendiente' ? `<input type="checkbox" data-com="${esc(c.id)}" aria-label="Seleccionar ${esc(c.invoiceCode)}">` : ''}</td>` : ''}<td><span class="code-pill">${esc(c.invoiceCode)}</span>${c.source === 'almacen' ? `<br><small class="fx-muted">${c.cbm} m³ × ${usd(c.seaRate)}/m³</small>` : ''}${c.labelNumber && c.invoiceId ? `<br><small class="fx-muted">Etiqueta ${esc(c.labelNumber)}</small>` : ''}</td><td>${esc(fecha(c.invoiceDate))}</td><td>${esc(c.clientName)}<br><small class="fx-muted">${esc(c.clientCode)}</small></td>${admin ? `<td>${esc(c.advisorName || '—')}</td>` : ''}<td class="fx-num">${c.category === 'fcl' ? '1 operación' : c.rule === 'fijo_cbm' ? c.base + ' CBM' : usd(c.base)}</td><td><small>${esc(textoRegla(c.rule, c.rate, null, c.costBase))}</small></td><td class="fx-num"><b>${usd(c.amount)}</b></td><td>${pillCom(c.status)}${c.paidDate ? `<br><small class="fx-muted">${esc(fecha(c.paidDate))}</small>` : ''}</td></tr>`).join('') : `<tr><td colspan="${admin ? 9 : 7}"><div class="empty compact">No hay comisiones con este filtro.</div></td></tr>`}
     </tbody></table></div></div>`;
 
     page().innerHTML = `<div class="page-head"><div><h1>Comisiones</h1><p>${admin ? 'Comisiones por recepción en almacén de cada asesor.' : 'Las comisiones que generan tus clientes.'}</p>${window.Periodo ? Periodo.selector(datos.items.map((c) => c.invoiceDate)) : ''}</div></div>${kpis}${porAsesor}${porTipo}${reglaAsesor}${reglasHtml}${porCliente}${filtros}${detalle}`;
@@ -828,10 +828,10 @@ Clave: ${claveMostrada}`).then(() => aviso('Copiado'), () => aviso('No se pudo c
         reservarNumero();
       }
     }
-    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mSeaRateLcl', 'Tarifa LCL acordada (USD por CBM)', etq?.seaRateLcl ?? '', 'number', 'min="0.01" max="9999999.99" step="0.01" placeholder="Ej.: 660"')}
+    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mSeaRateLcl', 'Precio de venta LCL, incluidos extras (USD por m³)', etq?.seaRateLcl ?? '', 'number', 'min="0.01" max="9999999.99" step="0.01" placeholder="Ej.: 660"')}
         ${field('mClientCost', 'Total cotizado (USD, solo referencia)', etq?.clientCost ?? '', 'number', 'min="0" step="0.01" placeholder="Ej.: 1240"')}
         <div class="field"><label for="mArea">Destino del shipping mark</label><select id="mArea"><option value="">Selecciona el estado de destino</option></select></div></div>
-      <small class="fx-muted">Solo se factura el CBM real recibido en almacén a esta tarifa. El total cotizado y el Packing List se conservan como referencia.</small></div>`;
+      <small class="fx-muted">La comisión LCL es el 5 % de los m³ recibidos × (precio de venta − $480). Sin tarifa propia se usan $660/m³. Solo se factura el CBM real recibido en almacén a esta tarifa. El total cotizado y el Packing List se conservan como referencia.</small></div>`;
     const asesora = $('fxAsesoraEtq');
     if (asesora) asesora.insertAdjacentHTML('afterend', html);
     else (cuerpo.querySelector('.modal-intro') || cuerpo).insertAdjacentHTML(cuerpo.querySelector('.modal-intro') ? 'afterend' : 'afterbegin', html);

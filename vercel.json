@@ -4,7 +4,7 @@
   "functions": {
     "api/index.js": {
       "maxDuration": 30,
-      "includeFiles": "{public/**,supabase/migrations/20261204000000_rutas.sql,supabase/migrations/20261204010000_fcl.sql,supabase/migrations/20261210000000_comisiones_recepcion.sql,descargas/**,node_modules/pdfkit/js/data/**}"
+      "includeFiles": "{public/**,supabase/migrations/20261204000000_rutas.sql,supabase/migrations/20261204010000_fcl.sql,supabase/migrations/20261210000000_comisiones_recepcion.sql,supabase/migrations/20261211000000_comisiones_margen_lcl.sql,descargas/**,node_modules/pdfkit/js/data/**}"
     }
   },
   "rewrites": [

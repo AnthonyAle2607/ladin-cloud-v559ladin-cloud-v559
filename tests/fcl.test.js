@@ -123,20 +123,20 @@ test('carrera entre anulación y pago nunca paga comisión de factura anulada',a
 test('LCL se genera al recibir, usa tarifa de respaldo y se paga sin factura', async () => {
  const before=(await ok('/comisiones')).totals;
  const {rows:[a,b,packing,fallback]}=await pool.query(`INSERT INTO etiquetas(numero,cliente_id,asesora_id,costo_cliente_usd,fecha_creacion,fecha_actualizacion,cbm_packing_list,cbm_real_china,tarifa_lcl_usd_cbm)
- VALUES('LCL-1',1,2,9999,'2026-12-04','2026-12-04',9,2,500),('LCL-2',1,3,NULL,'2026-12-04','2026-12-04',5,2,200),
+ VALUES('LCL-1',1,2,9999,'2026-12-04','2026-12-04',9,2,500),('LCL-2',1,3,NULL,'2026-12-04','2026-12-04',5,2,600),
  ('LCL-SIN-RECIBIR',1,2,900,'2026-12-04','2026-12-04',9,NULL,500),('LCL-SIN-TARIFA',1,2,500,'2026-12-04','2026-12-04',5,2,NULL) RETURNING id`);
  const mine=async()=> (await ok('/comisiones')).items.filter(c=>[a,b,packing,fallback].some(e=>c.labelId==='l'+e.id));
  let rows=await mine();assert.equal(rows.length,3);assert(rows.every(c=>c.invoiceId===''&&c.source==='almacen'));
- assert.equal((await ok('/comisiones')).totals.pending,before.pending+136);
- assert.equal(rows.find(c=>c.labelId==='l'+fallback.id).amount,66);
- assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,50);
+ assert.equal((await ok('/comisiones')).totals.pending,before.pending+32);
+ assert.equal(rows.find(c=>c.labelId==='l'+fallback.id).amount,18);
+ assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,2);
  assert.equal((await ok('/comisiones?mes=2026-11')).items.some(c=>c.labelId==='l'+a.id),false);
  assert.equal((await ok('/comisiones?mes=2026-12')).items.some(c=>c.labelId==='l'+a.id),true);
  assert.equal((await ok('/comisiones?asesora=u2',3)).items.some(c=>c.labelId==='l'+a.id),false);
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{labelId:'l'+packing.id,description:'Sin recibir'}]})).status,409);
  await pool.query('UPDATE etiquetas SET etiqueta_padre_id=$1,cajas_packing_list=3 WHERE id=$2',[a.id,b.id]);
  await pool.query('UPDATE etiquetas SET cbm_real_china=3 WHERE id=$1',[a.id]);
- rows=await mine();assert.equal(rows.length,3);assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,75);
+ rows=await mine();assert.equal(rows.length,3);assert.equal(rows.find(c=>c.labelId==='l'+a.id).amount,3);
  await pool.query('UPDATE etiquetas SET cbm_real_china=2 WHERE id=$1',[a.id]);
  const issuedBefore=await mine();
  const c=issuedBefore.find(c=>c.labelId==='l'+b.id);
@@ -144,11 +144,11 @@ test('LCL se genera al recibir, usa tarifa de respaldo y se paga sin factura', a
  assert.equal((await ok('/comisiones/pagar',1,'POST',{ids:[c.id]})).paid,1);
  assert.equal((await ok('/comisiones/pagar',1,'POST',{ids:[c.id]})).paid,0);
  await assert.rejects(pool.query('UPDATE etiquetas SET cbm_real_china=4 WHERE id=$1',[b.id]),/comisión pagada/);
- const items=[{description:'Primer flete',labelId:'l'+a.id,cbm:2,seaRate:500,extra:100},{description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:200}];
+ const items=[{description:'Primer flete',labelId:'l'+a.id,cbm:2,seaRate:500,extra:100},{description:'Segundo flete',labelId:'l'+b.id,cbm:2,seaRate:600}];
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[items[0],items[0]]})).status,400);
  assert.equal((await req('/facturas',1,'POST',{clientId:'c1',items:[{...items[0],cbm:9}]})).status,409);
  const f=await ok('/facturas',1,'POST',{clientId:'c1',date:'2026-12-05',items});
- assert.equal(f.total,1500);assert.equal(f.commission,null);
+ assert.equal(f.total,2300);assert.equal(f.commission,null);
  const afterIssue=await mine();assert.equal(afterIssue.length,3);assert.deepEqual(afterIssue.map(c=>[c.id,c.amount]),issuedBefore.map(c=>[c.id,c.amount]));
  await ok('/facturas/'+f.id+'/anular',1,'POST');
  assert.deepEqual(await mine(),afterIssue);
@@ -162,11 +162,11 @@ test('LCL se genera al recibir, usa tarifa de respaldo y se paga sin factura', a
  await billing.ensureSchema(pool);assert.deepEqual(await mine(),afterIssue);
  // El registro tardío de recepción crea la comisión una sola vez y usa su fecha, no la factura.
  await pool.query("UPDATE etiquetas SET cbm_real_china=.1,fecha_actualizacion='2027-01-02' WHERE id=$1",[packing.id]);
- let received=(await mine()).find(c=>c.labelId==='l'+packing.id);assert.equal(received.amount,2.5);assert.equal(received.invoiceDate,'2027-01-02');
+ let received=(await mine()).find(c=>c.labelId==='l'+packing.id);assert.equal(received.amount,0.1);assert.equal(received.invoiceDate,'2027-01-02');
  assert((await ok('/comisiones?mes=2027-01')).items.some(c=>c.id===received.id));
  await Promise.all([pool.query('UPDATE etiquetas SET cbm_real_china=.2 WHERE id=$1',[packing.id]),pool.query('UPDATE etiquetas SET cbm_real_china=.2 WHERE id=$1',[packing.id])]);
  assert.equal((await mine()).filter(c=>c.labelId==='l'+packing.id).length,1);
- assert.equal((await mine()).find(c=>c.labelId==='l'+packing.id).amount,5);
+ assert.equal((await mine()).find(c=>c.labelId==='l'+packing.id).amount,0.2);
  await pool.query('DELETE FROM etiquetas WHERE id=$1',[packing.id]);
  const archived=(await ok('/comisiones')).items.find(c=>c.id===received.id);assert.equal(archived.status,'anulada');assert.equal(archived.labelNumber,'LCL-SIN-RECIBIR');
 
@@ -226,14 +226,14 @@ test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y pe
  assert.deepEqual(labels.map(e=>e.asesora_id),[3,3,3,3,2]);
  assert.equal(labels[2].etiqueta_padre_id,itemPend.id);
  const all=(await ok('/comisiones')).items;
- assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPend.id).map(c=>[c.advisorId,c.status,c.base,c.amount]),[['u3','pendiente',300,15]]);
- assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPaid.id).map(c=>[c.advisorId,c.status,c.amount]),[['u2','pagada',7.5]]);
+ assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPend.id).map(c=>[c.advisorId,c.status,c.base,c.amount]),[['u3','pendiente',60,3]]);
+ assert.deepEqual(all.filter(c=>c.labelId==='l'+itemPaid.id).map(c=>[c.advisorId,c.status,c.amount]),[['u2','pagada',1.5]]);
  assert.equal((await ok('/facturas/'+pendiente.id)).advisorId,'u2');
  assert.equal((await ok('/comisiones',2)).items.some(c=>c.labelId==='l'+itemPend.id),false);
  assert.equal((await ok('/comisiones',3)).items.some(c=>c.labelId==='l'+itemPend.id),true);
  assert.deepEqual((await ok('/facturas/pendientes/c'+a.id)).map(e=>e.number),['TR-EST']);
  const estim=(await ok('/comisiones/estimadas?asesora=u3')).byAdvisor.find(e=>e.advisorId==='u3');
- assert(estim?.estimated>=3); // .1 CBM real en China × 600 USD/CBM × 5%, no los 7 CBM del Packing List.
+ assert(estim?.estimated>=0.6); // .1 CBM real en China × (600 − 480) USD/CBM × 5%, no los 7 CBM del Packing List.
  assert.equal((await req(q,1,'POST',data)).status,409);
 
  // Simula el caso existente: el cliente ya pertenece a la nueva asesora, pero quedó una etiqueta antigua.
@@ -243,4 +243,31 @@ test('reasignar cartera mueve etiquetas y LCL pendiente, conserva lo pagado y pe
  assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:1,commissions:2,distribution:{3:1}});
  assert.deepEqual(await ok(q,1,'POST',sync),{ok:true,moved:0,synced:1,labels:0,commissions:0,distribution:{3:1}});
  assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM historial WHERE registro_id=$1',[a.id])).rows[0].n,2);
+});
+
+
+test('margen LCL: ejemplos del audio, migración de pendientes e historial pagado', async()=>{
+ const rates=[600,630,660,730,480,null,460,580];
+ const expected=[6,7.5,9,12.5,0,9,0,5];
+ const ids=[];
+ for(let n=0;n<rates.length;n++){
+  const e=(await pool.query('INSERT INTO etiquetas(numero,cliente_id,asesora_id,cbm_real_china,tarifa_lcl_usd_cbm) VALUES($1,1,2,1,$2) RETURNING id',['MARGEN-'+n,rates[n]])).rows[0];ids.push(e.id);
+ }
+ let rows=(await pool.query('SELECT * FROM comisiones WHERE etiqueta_id=ANY($1::int[]) ORDER BY etiqueta_id',[ids])).rows;
+ assert.deepEqual(rows.map(r=>Number(r.monto)),expected);
+ assert(rows.every(r=>Number(r.costo_base_cbm)===480));
+ // Simula un pago histórico calculado sobre el flete y una pendiente bajo esa regla anterior.
+ await pool.query("UPDATE comisiones SET base=630,monto=31.5,costo_base_cbm=NULL,estado='pagada',fecha_pago='2026-12-10' WHERE etiqueta_id=$1",[ids[1]]);
+ await pool.query('UPDATE comisiones SET base=600,monto=30,costo_base_cbm=NULL WHERE etiqueta_id=$1',[ids[0]]);
+ const paidBefore=(await pool.query("SELECT * FROM comisiones WHERE estado='pagada' OR regla LIKE 'fcl_%' ORDER BY id")).rows;
+ const originalId=rows[0].id;
+ const migration=fs.readFileSync(path.join(__dirname,'../supabase/migrations/20261211000000_comisiones_margen_lcl.sql'),'utf8');
+ await pool.query(migration);await pool.query(migration);
+ assert.deepEqual((await pool.query("SELECT * FROM comisiones WHERE estado='pagada' OR regla LIKE 'fcl_%' ORDER BY id")).rows,paidBefore);
+ rows=(await pool.query('SELECT * FROM comisiones WHERE etiqueta_id=ANY($1::int[]) ORDER BY etiqueta_id',[ids])).rows;
+ assert.equal(rows[0].id,originalId);assert.equal(Number(rows[0].monto),6);assert.equal(Number(rows[0].base),120);
+ assert.equal(rows.length,8);
+ const report=await ok('/comisiones');
+ assert.match(report.items.find(c=>c.labelId==='l'+ids[0]).ruleLabel,/margen/);
+ assert.match(report.items.find(c=>c.labelId==='l'+ids[1]).ruleLabel,/histórica/);
 });
