@@ -188,7 +188,10 @@ function registrar(app, { db, auth }) {
   const r=await ruta(q,req.user,req.params.id,true), b=req.body;
   const departure=b.salida?fecha(b.salida):null, days=b.diasRuta==null||b.diasRuta===''?null:Number(b.diasRuta);
   if(days!==null&&(!Number.isInteger(days)||days<1||days>365))fail('Indica entre 1 y 365 días de ruta');
-  if((await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado NOT IN ('pendiente','desasignada') LIMIT 1",[r.id])).rows.length)fail('La ruta ya inició; usa la reprogramación de plazo',409);
+  const iniciada = (await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado NOT IN ('pendiente','desasignada') LIMIT 1",[r.id])).rows.length;
+  // Una incidencia antes de la primera carga no debe bloquear el plan inicial.
+  if(iniciada && ((r.salida && r.plazo) ||
+    (await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado=ANY($2::text[]) UNION ALL SELECT id FROM rutas_historial WHERE ruta_id=$1 AND accion=ANY($2::text[]) LIMIT 1",[r.id,MOVIMIENTO])).rows.length))fail('La ruta ya inició; usa la reprogramación de plazo',409);
   let warehouseId=r.almacen_id;
   if(b.almacenId && MANAGERS.includes(req.user.rol)){
    warehouseId=id(b.almacenId);
@@ -242,6 +245,7 @@ function registrar(app, { db, auth }) {
   if (!TRANSICIONES[i.estado]?.includes(b.estado)) fail('Transición de entrega no válida');
   const note = ['no_llego','extraviada','novedad'].includes(b.estado) ? texto(b.nota, 1000, 'Detalle de la incidencia') : String(b.nota || '').trim().slice(0,1000);
   if (MOVIMIENTO.includes(b.estado) && !(await q.query('SELECT etiqueta_id FROM rutas_recepciones WHERE etiqueta_id=$1 AND almacen_id=$2', [i.etiqueta_id, r.almacen_id])).rows.length) fail('Confirma primero la recepción en el almacén Venezuela de esta ruta', 409);
+  if (MOVIMIENTO.includes(b.estado) && (!r.salida || !r.plazo)) fail('Completa la salida y el plazo del plan de ruta antes de cargar, retirar, trasladar o entregar', 409);
   await q.query('UPDATE rutas_items SET estado=$1,activo=$2,version=version+1,actualizado_en=CURRENT_TIMESTAMP WHERE id=$3', [b.estado, b.estado !== 'entregada', i.id]);
   if (b.estado === 'no_llego') await q.query("INSERT INTO rutas_alertas(item_id,tipo,clave) VALUES($1,'no_llego',$2) ON CONFLICT(item_id,tipo,clave) DO NOTHING", [i.id, String(i.version+1)]);
   if (b.estado === 'entregada') await resolver(q, req.user, i.id, 'Entrega confirmada');

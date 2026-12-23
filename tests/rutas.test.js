@@ -133,6 +133,22 @@ test('desasignación libera el envío sin borrar el historial',async()=>{
  const history=(await pool.query('SELECT * FROM rutas_items WHERE etiqueta_id=3 ORDER BY id')).rows;
  assert.equal(history.length,2);assert.equal(history[0].estado,'desasignada');assert.equal(history[1].activo,true);
 });
+test('recepción e incidencias sin plan, movimiento solo después de completar fechas',async()=>{
+ const a=(await ok('/rutas/config',2)).almacenes.find(x=>x.nombre==='Almacén Caracas');
+ const label=(await pool.query("INSERT INTO etiquetas(numero,cliente_id,contenedor_id,area_destino,cbm_packing_list) VALUES('QA-PLAN',1,1,'Miranda',1.9) RETURNING id")).rows[0];
+ await ok('/rutas/destinos/'+label.id,2,'PUT',{estado:'Miranda',ciudad:'Los Teques',direccion:'Prueba'});
+ const r=await ok('/rutas',2,'POST',{nombre:'QA sin plan',almacenId:a.id});
+ await ok('/rutas/'+r.id+'/asignaciones',2,'POST',{etiquetaIds:[label.id]});
+ let d=await ok('/rutas/'+r.id,3), item=d.items[0];
+ await ok('/rutas/items/'+item.id+'/recepcion',3,'POST',{cbm:1.9});
+ const carga=await request('/rutas/items/'+item.id+'/estado',3,'PUT',{estado:'cargada',version:item.version});
+ assert.equal(carga.status,409);assert.match(carga.data.error,/Completa la salida y el plazo/);
+ await ok('/rutas/items/'+item.id+'/estado',3,'PUT',{estado:'novedad',nota:'Incidencia antes de carga',version:item.version});
+ await ok('/rutas/'+r.id+'/plan',3,'PUT',{salida:'2027-01-03T08:00:00-04:00',diasRuta:2});
+ d=await ok('/rutas/'+r.id,3);item=d.items[0];assert.equal(new Date(item.plazo).toISOString(),'2027-01-05T12:00:00.000Z');
+ await ok('/rutas/items/'+item.id+'/estado',3,'PUT',{estado:'cargada',version:item.version});
+ assert.equal((await request('/rutas/'+r.id+'/plan',3,'PUT',{salida:'2027-01-04T08:00:00-04:00',diasRuta:2})).status,409);
+});
 test('pantalla real con API PostgreSQL: planificación, móvil y almacén restringido',async()=>{
  const {chromium}=require('playwright');const browser=await chromium.launch({channel:process.env.TEST_BROWSER_CHANNEL||'msedge',headless:true});
  try{
