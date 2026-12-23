@@ -25,7 +25,7 @@ function fecha(value) {
 }
 async function tx(db, fn) { const c = await db.connect(); try { await c.query('BEGIN'); const result = await fn(c); await c.query('COMMIT'); return result; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } }
 async function audit(c, user, route, item, action, detail) { await c.query('INSERT INTO rutas_historial(usuario_id,ruta_id,item_id,accion,detalle) VALUES($1,$2,$3,$4,$5)', [user || null, route || null, item || null, action, detail]); }
-async function ensureSchema(db) { if (db.isPostgres && !db.isPostgres()) return; await db.query(fs.readFileSync(path.join(__dirname, 'supabase/migrations/20261204000000_rutas.sql'), 'utf8')); }
+async function ensureSchema(db) { if (db.isPostgres && !db.isPostgres()) return; for (const migration of ['20261204000000_rutas.sql','20261223090000_rutas_planificacion.sql']) await db.query(fs.readFileSync(path.join(__dirname, 'supabase/migrations', migration), 'utf8')); }
 async function revisarVencimientos(db) {
  const r = await db.query(`WITH vencidos AS (
  SELECT id,plazo FROM rutas_items WHERE activo=TRUE AND plazo<CURRENT_TIMESTAMP FOR UPDATE SKIP LOCKED
@@ -49,7 +49,7 @@ function registrar(app, { db, auth }) {
  async function ruta(q, user, routeId, lock = false) {
   const r = (await q.query(`SELECT * FROM rutas WHERE id=$1${lock ? ' FOR UPDATE' : ''}`, [id(routeId)])).rows[0];
   if (!r) fail('Ruta no encontrada', 404);
-  if (user.rol === 'almacen' && Number(await wh(q, user)) !== Number(r.almacen_id)) fail('Esta ruta pertenece a otro almacén', 403);
+  if (user.rol === 'almacen' && (!r.almacen_id || Number(await wh(q, user)) !== Number(r.almacen_id))) fail('Esta ruta pertenece a otro almacén', 403);
   return r;
  }
  async function item(q, user, itemId) {
@@ -86,10 +86,17 @@ function registrar(app, { db, auth }) {
   const r = (await q.query('INSERT INTO rutas_plantillas(nombre,estados,creado_por) VALUES($1,$2,$3) RETURNING *', [texto(req.body.nombre, 120, 'Nombre'), JSON.stringify(states), req.user.id])).rows[0];
   await audit(q, req.user.id, null, null, 'plantilla_creada', r.nombre); return r;
  })));
+ app.delete('/api/rutas/plantillas/:id', auth, manager, wrap(req => tx(db, async q => {
+  const pid=id(req.params.id), p=(await q.query('SELECT id,nombre FROM rutas_plantillas WHERE id=$1 FOR UPDATE',[pid])).rows[0];
+  if (!p) fail('Plantilla no encontrada',404);
+  if ((await q.query('SELECT id FROM rutas WHERE plantilla_id=$1 LIMIT 1',[pid])).rows.length) fail('La plantilla tiene rutas asociadas; se conserva su historial',409);
+  await q.query('DELETE FROM rutas_plantillas WHERE id=$1',[pid]);
+  await audit(q,req.user.id,null,null,'plantilla_borrada',p.nombre); return {ok:true};
+ })));
  app.get('/api/rutas/candidatos', auth, manager, wrap(async req => {
   const month = String(req.query.eta || ''); if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) fail('El filtro ETA debe incluir año y mes');
   const rows = (await db.query(`SELECT e.id,e.numero,e.area_destino AS estado,e.tipo_mercancia,
-   c.nombre AS cliente,co.numero AS contenedor,co.fecha_estimada AS eta,d.ciudad,d.direccion,
+   c.nombre AS cliente,co.id AS contenedor_id,co.numero AS contenedor,co.fecha_estimada AS eta,d.ciudad,d.direccion,
    e.cbm_packing_list AS cbm_previsto,rx.cbm AS cbm_confirmado,rx.almacen_id AS recibido_almacen
    FROM etiquetas e JOIN clientes c ON c.id=e.cliente_id LEFT JOIN contenedores co ON co.id=e.contenedor_id
    LEFT JOIN rutas_destinos d ON d.etiqueta_id=e.id LEFT JOIN rutas_recepciones rx ON rx.etiqueta_id=e.id
@@ -109,14 +116,24 @@ function registrar(app, { db, auth }) {
   await audit(q, req.user.id, null, null, 'destino_actualizado', `Shipping mark ${eid}: ${state}, ${city}, ${address}`); return { ok: true };
  })));
  app.post('/api/rutas', auth, manager, wrap(req => tx(db, async q => {
-  const b = req.body, departure = fecha(b.salida), deadline = fecha(b.plazo);
-  if (deadline < departure) fail('El plazo debe ser posterior a la salida');
-  const template = (await q.query('SELECT * FROM rutas_plantillas WHERE id=$1 FOR UPDATE', [id(b.plantillaId)])).rows[0];
-  if (!template) fail('Plantilla no válida');
-  if (!(await q.query('SELECT id FROM rutas_almacenes WHERE id=$1', [id(b.almacenId)])).rows.length) fail('Almacén no válido');
-  const count = Number((await q.query('SELECT COUNT(*) AS n FROM rutas WHERE plantilla_id=$1', [template.id])).rows[0].n) + 1;
-  const name = b.nombre ? texto(b.nombre, 150, 'Nombre') : `${template.nombre} ${count}`;
-  const r = (await q.query('INSERT INTO rutas(nombre,plantilla_id,almacen_id,salida,plazo,creado_por) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [name, template.id, id(b.almacenId), departure, deadline, req.user.id])).rows[0];
+  const b = req.body, departure = b.salida ? fecha(b.salida) : null;
+  const days = b.diasRuta == null || b.diasRuta === '' ? null : Number(b.diasRuta);
+  if (days !== null && (!Number.isInteger(days) || days < 1 || days > 365)) fail('Indica entre 1 y 365 días de ruta');
+  const deadline = b.plazo ? fecha(b.plazo) : departure && days ? new Date(Date.parse(departure)+days*86400000).toISOString() : null;
+  if (departure && deadline && deadline < departure) fail('El plazo debe ser posterior a la salida');
+  const template = b.plantillaId ? (await q.query('SELECT * FROM rutas_plantillas WHERE id=$1 FOR UPDATE', [id(b.plantillaId)])).rows[0] : null;
+  if (b.plantillaId && !template) fail('Plantilla no válida');
+  const warehouses=(await q.query('SELECT id FROM rutas_almacenes ORDER BY id')).rows;
+  const warehouseId=b.almacenId ? id(b.almacenId) : warehouses.length===1 ? warehouses[0].id : null;
+  if (warehouseId && !warehouses.some(w=>Number(w.id)===Number(warehouseId))) fail('Almacén no válido');
+  const count = template ? Number((await q.query('SELECT COUNT(*) AS n FROM rutas WHERE plantilla_id=$1', [template.id])).rows[0].n) + 1 : null;
+  const name = b.nombre ? texto(b.nombre,150,'Nombre') : template ? `${template.nombre} ${count}` : 'Ruta de entrega';
+  const limit=b.bloqueCbm==null||b.bloqueCbm===''?5:Number(b.bloqueCbm);
+  if(!Number.isFinite(limit)||limit<0.0001||limit>1000000||Math.abs(Math.round(limit*10000)-limit*10000)>1e-6)fail('Capacidad de bloque no válida');
+  const truck=b.tipoCamion||null, trucks=b.cantidadCamiones==null||b.cantidadCamiones===''?null:Number(b.cantidadCamiones);
+  if(truck&&!['NPR','750','600'].includes(truck))fail('Tipo de camión no válido');
+  if(trucks!==null&&(!Number.isInteger(trucks)||trucks<1||trucks>1000))fail('Cantidad de camiones no válida');
+  const r = (await q.query('INSERT INTO rutas(nombre,plantilla_id,almacen_id,salida,plazo,creado_por,dias_ruta,bloque_cbm,tipo_camion,cantidad_camiones) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *', [name,template?.id||null,warehouseId,departure,deadline,req.user.id,days,limit,truck,trucks])).rows[0];
   await audit(q, req.user.id, r.id, null, 'ruta_creada', name); return r;
  })));
  app.get('/api/rutas', auth, operativo, wrap(async req => {
@@ -126,15 +143,15 @@ function registrar(app, { db, auth }) {
    (SELECT COUNT(*) FROM rutas_items i WHERE i.ruta_id=r.id AND i.estado<>'desasignada') AS envios,
    (SELECT COUNT(*) FROM rutas_items i WHERE i.ruta_id=r.id AND i.estado='entregada') AS entregados,
    (SELECT COUNT(*) FROM rutas_alertas al JOIN rutas_items i ON i.id=al.item_id WHERE i.ruta_id=r.id AND al.resuelta_en IS NULL) AS alertas
-   FROM rutas r JOIN rutas_almacenes a ON a.id=r.almacen_id JOIN rutas_plantillas p ON p.id=r.plantilla_id
-   ${req.user.rol === 'almacen' ? 'WHERE r.almacen_id=$1' : ''} ORDER BY r.salida DESC,r.id DESC`, req.user.rol === 'almacen' ? [wid || 0] : [])).rows.map(r => ({ ...r, estados: JSON.parse(r.estados), completada: Number(r.envios) > 0 && Number(r.envios) === Number(r.entregados) }));
+   FROM rutas r LEFT JOIN rutas_almacenes a ON a.id=r.almacen_id LEFT JOIN rutas_plantillas p ON p.id=r.plantilla_id
+   ${req.user.rol === 'almacen' ? 'WHERE r.almacen_id=$1' : ''} ORDER BY r.salida DESC,r.id DESC`, req.user.rol === 'almacen' ? [wid || 0] : [])).rows.map(r => ({ ...r, estados: r.estados ? JSON.parse(r.estados) : [], completada: Number(r.envios) > 0 && Number(r.envios) === Number(r.entregados) }));
  }));
  app.get('/api/rutas/:id', auth, operativo, wrap(async req => {
   const r = await ruta(db, req.user, req.params.id); await revisarVencimientos(db);
   const items = (await db.query(`SELECT i.*,e.numero,e.area_destino,c.nombre AS cliente,c.telefono,d.ciudad,d.direccion,
-   rx.cbm AS cbm_confirmado,rx.almacen_id AS recibido_almacen,rx.recibido_en,e.cbm_packing_list AS cbm_previsto
+   rx.cbm AS cbm_confirmado,rx.almacen_id AS recibido_almacen,rx.recibido_en,e.cbm_packing_list AS cbm_previsto,co.id AS contenedor_id,co.numero AS contenedor
    FROM rutas_items i JOIN etiquetas e ON e.id=i.etiqueta_id JOIN clientes c ON c.id=e.cliente_id
-   LEFT JOIN rutas_destinos d ON d.etiqueta_id=e.id LEFT JOIN rutas_recepciones rx ON rx.etiqueta_id=e.id
+   LEFT JOIN rutas_destinos d ON d.etiqueta_id=e.id LEFT JOIN rutas_recepciones rx ON rx.etiqueta_id=e.id LEFT JOIN contenedores co ON co.id=e.contenedor_id
    WHERE i.ruta_id=$1 ORDER BY i.id`, [r.id])).rows;
   const alerts = (await db.query('SELECT a.*,e.numero FROM rutas_alertas a JOIN rutas_items i ON i.id=a.item_id JOIN etiquetas e ON e.id=i.etiqueta_id WHERE i.ruta_id=$1 ORDER BY a.creado_en DESC', [r.id])).rows;
   const history = (await db.query('SELECT h.*,u.nombre AS usuario FROM rutas_historial h LEFT JOIN usuarios u ON u.id=h.usuario_id WHERE h.ruta_id=$1 ORDER BY h.id DESC', [r.id])).rows;
@@ -144,14 +161,14 @@ function registrar(app, { db, auth }) {
   const r = await ruta(q, req.user, req.params.id, true);
   const raw = req.body.etiquetaIds; if (!Array.isArray(raw) || !raw.length || raw.length > 200) fail('Selecciona entre 1 y 200 shipping marks');
   const ids = [...new Set(raw.map(id))].sort((a,b) => a-b);
-  const states = JSON.parse((await q.query('SELECT estados FROM rutas_plantillas WHERE id=$1', [r.plantilla_id])).rows[0].estados);
+  const states = r.plantilla_id ? JSON.parse((await q.query('SELECT estados FROM rutas_plantillas WHERE id=$1', [r.plantilla_id])).rows[0].estados) : null;
   if ((await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado NOT IN ('pendiente','desasignada') LIMIT 1", [r.id])).rows.length) fail('La ruta ya inició su ejecución; crea otra salida', 409);
   for (const eid of ids) {
    const e = (await q.query('SELECT * FROM etiquetas WHERE id=$1 FOR UPDATE', [eid])).rows[0];
    if (!e) fail('Shipping mark no encontrado');
    if (e.tiene_subetiquetas || (await q.query('SELECT id FROM etiquetas WHERE etiqueta_padre_id=$1 LIMIT 1', [eid])).rows.length) fail('Asigna los shipping marks secundarios, no el principal agregado');
    const d = (await q.query('SELECT * FROM rutas_destinos WHERE etiqueta_id=$1', [eid])).rows[0];
-   if (!states.includes(e.area_destino) || !d?.ciudad || !d?.direccion) fail(`Completa el destino de ${e.numero} y verifica que pertenezca a la zona de la ruta`);
+   if (!e.area_destino || (states && !states.includes(e.area_destino)) || !d?.ciudad || !d?.direccion) fail(`Completa el destino de ${e.numero} y verifica que pertenezca a la zona de la ruta`);
    if ((await q.query("SELECT id FROM rutas_items WHERE etiqueta_id=$1 AND (activo=TRUE OR estado='entregada')", [eid])).rows.length) fail(`El shipping mark ${e.numero} ya está asignado o entregado`, 409);
    const receipt = (await q.query('SELECT almacen_id FROM rutas_recepciones WHERE etiqueta_id=$1', [eid])).rows[0];
    if (receipt && Number(receipt.almacen_id) !== Number(r.almacen_id)) fail(`El shipping mark ${e.numero} está recibido en otro almacén; selecciona una ruta de ese almacén`, 409);
@@ -167,9 +184,39 @@ function registrar(app, { db, auth }) {
   await q.query("UPDATE rutas_items SET activo=FALSE,estado='desasignada',version=version+1,actualizado_en=CURRENT_TIMESTAMP WHERE id=$1", [i.id]);
   await resolver(q, req.user, i.id, reason); await audit(q, req.user.id, r.id, i.id, 'desasignada', reason); return { ok: true };
  })));
+ app.put('/api/rutas/:id/plan',auth,operativo,wrap(req=>tx(db,async q=>{
+  const r=await ruta(q,req.user,req.params.id,true), b=req.body;
+  const departure=b.salida?fecha(b.salida):null, days=b.diasRuta==null||b.diasRuta===''?null:Number(b.diasRuta);
+  if(days!==null&&(!Number.isInteger(days)||days<1||days>365))fail('Indica entre 1 y 365 días de ruta');
+  const iniciada = (await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado NOT IN ('pendiente','desasignada') LIMIT 1",[r.id])).rows.length;
+  // Una incidencia antes de la primera carga no debe bloquear el plan inicial.
+  if(iniciada && ((r.salida && r.plazo) ||
+    (await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND estado=ANY($2::text[]) UNION ALL SELECT id FROM rutas_historial WHERE ruta_id=$1 AND accion=ANY($2::text[]) LIMIT 1",[r.id,MOVIMIENTO])).rows.length))fail('La ruta ya inició; usa la reprogramación de plazo',409);
+  let warehouseId=r.almacen_id;
+  if(b.almacenId && MANAGERS.includes(req.user.rol)){
+   warehouseId=id(b.almacenId);
+   if(!(await q.query('SELECT id FROM rutas_almacenes WHERE id=$1',[warehouseId])).rows.length)fail('Almacén no válido');
+   if((await q.query('SELECT i.id FROM rutas_items i JOIN rutas_recepciones rx ON rx.etiqueta_id=i.etiqueta_id WHERE i.ruta_id=$1 AND i.activo=TRUE AND rx.almacen_id<>$2 LIMIT 1',[r.id,warehouseId])).rows.length)fail('Hay recepciones en otro almacén',409);
+  }
+  const deadline=departure&&days?new Date(Date.parse(departure)+days*86400000).toISOString():r.plazo;
+  if(departure&&deadline&&Date.parse(deadline)<Date.parse(departure))fail('El plazo no puede ser anterior a la salida');
+  let limit=r.bloque_cbm,truck=r.tipo_camion,trucks=r.cantidad_camiones;
+  if(MANAGERS.includes(req.user.rol)){
+   if(b.bloqueCbm!=null&&b.bloqueCbm!=='')limit=Number(b.bloqueCbm);
+   if(b.tipoCamion!==undefined)truck=b.tipoCamion||null;
+   if(b.cantidadCamiones!==undefined)trucks=b.cantidadCamiones==null||b.cantidadCamiones===''?null:Number(b.cantidadCamiones);
+   if(!Number.isFinite(Number(limit))||Number(limit)<0.0001||Number(limit)>1000000||Math.abs(Math.round(Number(limit)*10000)-Number(limit)*10000)>1e-6)fail('Capacidad de bloque no válida');
+   if(truck&&!['NPR','750','600'].includes(truck))fail('Tipo de camión no válido');
+   if(trucks!==null&&(!Number.isInteger(trucks)||trucks<1||trucks>1000))fail('Cantidad de camiones no válida');
+  }
+  await q.query('UPDATE rutas SET salida=$1,dias_ruta=$2,plazo=$3,almacen_id=$4,bloque_cbm=$5,tipo_camion=$6,cantidad_camiones=$7 WHERE id=$8',[departure,days,deadline,warehouseId,limit,truck,trucks,r.id]);
+  const items=(await q.query('SELECT * FROM rutas_items WHERE ruta_id=$1 AND activo=TRUE AND plazo_propio=FALSE FOR UPDATE',[r.id])).rows;
+  for(const i of items){await q.query('UPDATE rutas_items SET plazo=$1,version=version+1 WHERE id=$2',[deadline,i.id]);if(String(deadline)!==String(i.plazo))await resolver(q,req.user,i.id,'Plan de ruta actualizado',true);}
+  await audit(q,req.user.id,r.id,null,'plan_actualizado',`Salida: ${departure||'pendiente'}, días: ${days||'pendientes'}`);return {ok:true};
+ })));
  app.put('/api/rutas/:id/plazo', auth, manager, wrap(req => tx(db, async q => {
   const r = await ruta(q, req.user, req.params.id, true), deadline = fecha(req.body.plazo), reason = texto(req.body.motivo, 1000, 'Motivo');
-  if (Date.parse(deadline) < Date.parse(r.salida)) fail('El plazo no puede ser anterior a la salida');
+  if (deadline && r.salida && Date.parse(deadline) < Date.parse(r.salida)) fail('El plazo no puede ser anterior a la salida');
   await q.query('UPDATE rutas SET plazo=$1 WHERE id=$2', [deadline, r.id]);
   const items = (await q.query('SELECT * FROM rutas_items WHERE ruta_id=$1 AND activo=TRUE AND plazo_propio=FALSE FOR UPDATE', [r.id])).rows;
   for (const i of items) { await q.query('UPDATE rutas_items SET plazo=$1,version=version+1 WHERE id=$2', [deadline, i.id]); if (Date.parse(deadline) !== Date.parse(i.plazo)) await resolver(q, req.user, i.id, `Reprogramación: ${reason}`, true); }
@@ -179,13 +226,14 @@ function registrar(app, { db, auth }) {
   const { row: i, route: r } = await item(q, req.user, req.params.id), own = req.body.plazo != null;
   if (!i.activo) fail('El envío está cerrado', 409);
   const deadline = own ? fecha(req.body.plazo) : r.plazo, reason = texto(req.body.motivo, 1000, 'Motivo');
-  if (Date.parse(deadline) < Date.parse(r.salida)) fail('El plazo no puede ser anterior a la salida');
+  if (deadline && r.salida && Date.parse(deadline) < Date.parse(r.salida)) fail('El plazo no puede ser anterior a la salida');
   await q.query('UPDATE rutas_items SET plazo=$1,plazo_propio=$2,version=version+1 WHERE id=$3', [deadline, own, i.id]);
   if (Date.parse(deadline) !== Date.parse(i.plazo)) await resolver(q, req.user, i.id, `Reprogramación: ${reason}`, true); await audit(q, req.user.id, r.id, i.id, 'plazo_envio', `${deadline}: ${reason}`); return { ok: true };
  })));
  app.post('/api/rutas/items/:id/recepcion', auth, operativo, wrap(req => tx(db, async q => {
   const { row: i, route: r } = await item(q, req.user, req.params.id), value = req.body.cbm;
   if (!i.activo || !['pendiente','no_llego','extraviada','novedad'].includes(i.estado)) fail('Solo se confirma recepción antes de cargar el envío', 409);
+  if(!r.almacen_id)fail('Asigna el almacén responsable antes de confirmar recepción',409);
   const cbm = Number(value); if (value == null || String(value).trim() === '' || !Number.isFinite(cbm) || cbm < 0 || cbm > 1000000) fail('Indica el CBM recibido, cero o mayor');
   if ((await q.query('SELECT etiqueta_id FROM rutas_recepciones WHERE etiqueta_id=$1', [i.etiqueta_id])).rows.length) fail('La recepción ya fue confirmada', 409);
   await q.query('INSERT INTO rutas_recepciones(etiqueta_id,almacen_id,cbm,recibido_por) VALUES($1,$2,$3,$4)', [i.etiqueta_id, r.almacen_id, cbm, req.user.id]);
@@ -197,6 +245,7 @@ function registrar(app, { db, auth }) {
   if (!TRANSICIONES[i.estado]?.includes(b.estado)) fail('Transición de entrega no válida');
   const note = ['no_llego','extraviada','novedad'].includes(b.estado) ? texto(b.nota, 1000, 'Detalle de la incidencia') : String(b.nota || '').trim().slice(0,1000);
   if (MOVIMIENTO.includes(b.estado) && !(await q.query('SELECT etiqueta_id FROM rutas_recepciones WHERE etiqueta_id=$1 AND almacen_id=$2', [i.etiqueta_id, r.almacen_id])).rows.length) fail('Confirma primero la recepción en el almacén Venezuela de esta ruta', 409);
+  if (MOVIMIENTO.includes(b.estado) && (!r.salida || !r.plazo)) fail('Completa la salida y el plazo del plan de ruta antes de cargar, retirar, trasladar o entregar', 409);
   await q.query('UPDATE rutas_items SET estado=$1,activo=$2,version=version+1,actualizado_en=CURRENT_TIMESTAMP WHERE id=$3', [b.estado, b.estado !== 'entregada', i.id]);
   if (b.estado === 'no_llego') await q.query("INSERT INTO rutas_alertas(item_id,tipo,clave) VALUES($1,'no_llego',$2) ON CONFLICT(item_id,tipo,clave) DO NOTHING", [i.id, String(i.version+1)]);
   if (b.estado === 'entregada') await resolver(q, req.user, i.id, 'Entrega confirmada');

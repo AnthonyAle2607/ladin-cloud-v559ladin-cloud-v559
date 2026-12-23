@@ -13,7 +13,9 @@
 const PDFDocument = require('pdfkit');
 const jwt = require('jsonwebtoken');
 const rateLimit = require('express-rate-limit');
+const multer = require('multer');
 const fcl = require('./fcl');
+const { notaImportes, salidaConfirmada } = require('./notas-cobro');
 
 const REGLA_LCL = 'lcl_etiqueta';
 // La misma base monetaria, redondeada por etiqueta, alimenta las tres vistas y la factura.
@@ -39,10 +41,23 @@ const num = (v) => {
 };
 const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 const r3 = (n) => Math.round((n + Number.EPSILON) * 1000) / 1000;
+const r4 = (n) => Math.round((n + Number.EPSILON) * 10000) / 10000;
 const fecha = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null);
 const texto = (v, max) => { const s = String(v ?? '').trim(); return s ? s.slice(0, max) : null; };
 const iso = (v) => (v instanceof Date ? v.toISOString() : v ? String(v) : '');
 const usd = (n) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const comprobanteUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:2*1024*1024,files:1,fields:8,fieldSize:4096}}).single('proof');
+function solicitarComprobante(req,res,next){
+  if(!req.is('multipart/form-data'))return next();
+  comprobanteUpload(req,res,err=>err?res.status(err.code==='LIMIT_FILE_SIZE'?413:400).json({error:'Comprobante inválido o mayor de 2 MB'}):next());
+}
+function tipoComprobante(buffer){
+  if(!Buffer.isBuffer(buffer)||!buffer.length||buffer.length>2*1024*1024)return null;
+  if(buffer.subarray(0,5).toString('ascii')==='%PDF-')return 'application/pdf';
+  if(buffer.subarray(0,3).equals(Buffer.from([0xff,0xd8,0xff])))return 'image/jpeg';
+  if(buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'image/png';
+  return null;
+}
 
 /**
  * Encabezado de los PDF con el logotipo horizontal oficial (manual de marca: sin deformar y con margen libre) y una
@@ -60,6 +75,39 @@ function encabezadoPdf(doc, subtitulo) {
  * Teléfono → número para wa.me (solo dígitos, con código de país). Venezuela por defecto:
  * 0412-1234567 y 412-1234567 → 584121234567. Si ya trae código (+58…, +1…) se respeta. Devuelve null si no es utilizable.
  */
+async function generarNotaPdf(PDFKit,nota){
+  return new Promise((resolve,reject)=>{
+    const doc=new PDFKit({size:'A4',margin:40});
+    const chunks=[];doc.on('data',x=>chunks.push(x));doc.on('error',reject);doc.on('end',()=>resolve(Buffer.concat(chunks)));
+    encabezadoPdf(doc,'Nota de cobro (no es factura fiscal)');
+    doc.fontSize(14).font('Helvetica-Bold').text(nota.codigo,400,40,{width:155,align:'right'});
+    doc.moveDown().fontSize(10).font('Helvetica').text('Cliente: '+nota.cliente+' · Código: '+(nota.clienteCodigo||'—'),40,105,{width:515});
+    doc.text('Contenedor: '+nota.contenedor+' · Salida real China: '+nota.salida,{width:515});
+    doc.text('Emisión: '+nota.fecha+' · Exigible cuando el contenedor llegue a Venezuela',{width:515});
+    doc.moveDown();
+    const cols=[[40,120,'Descripción'],[160,30,'Cajas'],[190,54,'CBM'],[244,59,'$/CBM'],[303,63,'Terrestre'],[366,54,'Extra'],[420,67,'Maquinaria'],[487,68,'Monto']];
+    const header=()=>{
+      const y=doc.y;doc.rect(40,y,515,20).fill('#001E52');doc.font('Helvetica-Bold').fontSize(8).fillColor('#FFFFFF');
+      cols.forEach(([x,w,t])=>doc.text(t,x+3,y+6,{width:w-6,lineBreak:false}));
+      doc.y=y+20;doc.font('Helvetica').fontSize(9).fillColor('#001E52');
+    };header();
+    for(const i of nota.items){
+      const valores=[i.descripcion,String(i.cajas),i.cbm.toFixed(4),usd(i.tarifaMaritima),i.volumenTerrestre?usd(i.volumenTerrestre*i.tarifaTerrestre):'—',i.extra?usd(i.extra):'—',i.maquinaria?usd(i.maquinaria):'—',usd(i.monto)];
+      const h=Math.max(24,doc.heightOfString(valores[0],{width:114})+10);
+      if(doc.y+h>750){doc.addPage();header();}
+      const y=doc.y;cols.forEach(([x,w],n)=>doc.text(valores[n],x+3,y+4,{width:w-6,lineBreak:n===0})); doc.y=y+h; doc.moveTo(40,doc.y).lineTo(555,doc.y).strokeColor('#cdd6e3').stroke();
+    }
+    if(doc.y>690)doc.addPage();
+    const cajas=nota.items.reduce((s,i)=>s+i.cajas,0),cbm=nota.items.reduce((s,i)=>s+Math.round(i.cbm*10000),0)/10000;
+    doc.moveDown().font('Helvetica-Bold').fontSize(10).text('Total cajas: '+cajas+'    |    CBM total: '+cbm.toFixed(4),40,doc.y,{width:515});
+    doc.moveDown().font('Helvetica-Bold').fontSize(12).text('TOTAL USD: '+usd(nota.total),40,doc.y,{width:515,align:'right'});
+    doc.font('Helvetica').fontSize(10).text('Saldo al emitir: '+usd(nota.total),{width:515,align:'right'});
+    if(nota.motivo)doc.moveDown().text('Motivo de ajuste del mínimo: '+nota.motivo,{width:515});
+    if(nota.observaciones)doc.moveDown().text('Observaciones: '+nota.observaciones,{width:515});
+    doc.end();
+  });
+}
+
 function numeroWhatsapp(telefono) {
   let d = String(telefono || '').replace(/\D/g, '').replace(/^00/, '');
   if (!d) return null;
@@ -148,8 +196,18 @@ async function ensureSchema(db) {
   await db.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_comisiones_factura_sin_detalle ON comisiones(factura_id) WHERE factura_item_id IS NULL');
   await db.query('CREATE UNIQUE INDEX IF NOT EXISTS idx_comisiones_detalle ON comisiones(factura_item_id) WHERE factura_item_id IS NOT NULL');
   await db.query('CREATE INDEX IF NOT EXISTS idx_comisiones_factura ON comisiones(factura_id)');
-  if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261210000000_comisiones_recepcion.sql'),'utf8'));
-  if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261211000000_comisiones_margen_lcl.sql'),'utf8'));
+  await db.query('ALTER TABLE etiquetas ADD COLUMN IF NOT EXISTS maquinaria_usd NUMERIC(10,2) NOT NULL DEFAULT 0');
+  await db.query('ALTER TABLE etiquetas ADD COLUMN IF NOT EXISTS extra_despacho_usd NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK(extra_despacho_usd>=0)');
+  await db.query('ALTER TABLE factura_items ADD COLUMN IF NOT EXISTS maquinaria_usd NUMERIC(10,2) NOT NULL DEFAULT 0');
+  if (!db.isPostgres || db.isPostgres()) {
+    const escala=(await db.query("SELECT numeric_scale FROM information_schema.columns WHERE table_schema='public' AND table_name='etiquetas' AND column_name='cbm_real_china'")).rows[0];
+    // No reejecutar migraciones que recalculan comisiones con el CBM ampliado.
+    if(Number(escala?.numeric_scale||0)<4){
+      await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261210000000_comisiones_recepcion.sql'),'utf8'));
+      await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261211000000_comisiones_margen_lcl.sql'),'utf8'));
+    }
+  }
+  if (!db.isPostgres || db.isPostgres()) await db.query(require('fs').readFileSync(require('path').join(__dirname,'supabase/migrations/20261223000100_notas_cobro_contenedor.sql'),'utf8'));
 }
 
 /* ---------- rutas ---------- */
@@ -159,12 +217,12 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   const FACTURA_SQL = `SELECT f.id,f.codigo,f.cliente_id,f.asesora_id,TO_CHAR(f.fecha_factura,'YYYY-MM-DD') AS fecha_factura,
       TO_CHAR(f.fecha_pedido,'YYYY-MM-DD') AS fecha_pedido,TO_CHAR(f.fecha_carga,'YYYY-MM-DD') AS fecha_carga,
       TO_CHAR(f.fecha_estimada_llegada,'YYYY-MM-DD') AS fecha_estimada_llegada,f.direccion,f.metodo_envio,f.metodo_pago,
-      f.modo_entrega,f.forma_declarar,f.otros_servicios,f.observaciones,f.total,f.pagado,f.estado,f.fecha_creacion,
+      f.modo_entrega,f.forma_declarar,f.otros_servicios,f.observaciones,${db.isPostgres && !db.isPostgres() ? 'NULL AS contenedor_id,NULL AS contenedor_numero,NULL AS nota_sent_at' : 'f.contenedor_id,f.contenedor_numero,f.nota_sent_at'},f.total,f.pagado,f.estado,f.fecha_creacion,
       c.nombre AS cliente_nombre,c.apellido AS cliente_apellido,c.codigo_cliente,c.telefono AS cliente_telefono,
       u.nombre AS asesora_nombre,u.codigo_asesora
     FROM facturas f JOIN clientes c ON c.id=f.cliente_id LEFT JOIN usuarios u ON u.id=f.asesora_id`;
 
-  const estadoPago = (f) => (f.estado === 'anulada' ? 'anulada' : Number(f.pagado) <= 0 ? 'pendiente' : Number(f.pagado) + 0.005 >= Number(f.total) ? 'pagada' : 'parcial');
+  const estadoPago = (f) => (f.estado === 'anulada' ? 'anulada' : Number(f.pagado) <= 0 ? (f.nota_sent_at ? 'enviada' : 'pendiente') : Number(f.pagado) + 0.005 >= Number(f.total) ? 'pagada' : 'parcial');
 
   const facturaOut = (f) => ({
     id: String(f.id), codigo: f.codigo, clientId: `c${f.cliente_id}`, clientCode: f.codigo_cliente || '',
@@ -174,17 +232,17 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     address: f.direccion || '', shipping: f.metodo_envio || '', paymentMethod: f.metodo_pago || '', delivery: f.modo_entrega || '',
     declaration: f.forma_declarar || '', otherServices: f.otros_servicios || '', notes: f.observaciones || '',
     total: Number(f.total), paid: Number(f.pagado), balance: r2(Number(f.total) - Number(f.pagado)),
-    status: f.estado, paymentStatus: estadoPago(f), createdAt: iso(f.fecha_creacion),
+    isNote: !!f.contenedor_id, containerId: f.contenedor_id ? 'co'+f.contenedor_id : '', containerNumber: f.contenedor_numero || '', sentAt: iso(f.nota_sent_at), status: f.estado, paymentStatus: estadoPago(f), createdAt: iso(f.fecha_creacion),
   });
 
   const itemOut = (i) => ({
     id: String(i.id), labelId: i.etiqueta_id ? `l${i.etiqueta_id}` : '', description: i.descripcion, boxes: Number(i.cajas),
     cbm: Number(i.cbm), weight: Number(i.peso), seaRate: Number(i.tarifa_maritima), landVolume: Number(i.volumen_terrestre),
-    landRate: Number(i.tarifa_terrestre), extra: Number(i.extra), amount: Number(i.monto),
+    landRate: Number(i.tarifa_terrestre), extra: Number(i.extra), machinery: Number(i.maquinaria_usd||0), amount: Number(i.monto),
     agreedAmount: i.monto_acordado != null ? Number(i.monto_acordado) : null,
   });
 
-  const pagoOut = (p) => ({ id: String(p.id), date: p.fecha, amount: Number(p.monto), method: p.metodo || '', reference: p.referencia || '', createdAt: iso(p.fecha_creacion) });
+  const pagoOut = (p) => ({ id: String(p.id), date: p.fecha, amount: Number(p.monto), method: p.metodo || '', reference: p.referencia || '', proofType: p.proof_type || '', createdAt: iso(p.fecha_creacion) });
 
   const comisionOut = (c) => ({
     id: String(c.id), invoiceId: c.factura_id ? String(c.factura_id) : '', source: c.origen, labelId: c.etiqueta_id ? 'l'+c.etiqueta_id : '', cbm: Number(c.cbm_recibido || 0), seaRate: Number(c.tarifa_cbm || 0), invoiceCode: c.factura_codigo || c.etiqueta_numero || 'Recepción', invoiceDate: c.fecha_factura, invoiceTotal: Number(c.factura_total),
@@ -204,7 +262,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   }
 
   /** Valida líneas libres y toma las cifras LCL de las etiquetas ya bloqueadas. */
-  function validarItems(entrada, recepciones) {
+  function validarItems(entrada, recepciones, esNota = false) {
     const items = [];
     for (const [n, l] of entrada.entries()) {
       const etiquetaId = l?.labelId ? intId(l.labelId) : null;
@@ -218,7 +276,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         : l?.seaRate === '' || l?.seaRate == null ? TARIFA_MARITIMA : num(l.seaRate);
       const volumenTerrestre = l?.landVolume === '' || l?.landVolume == null ? 0 : num(l.landVolume);
       const tarifaTerrestre = l?.landRate === '' || l?.landRate == null ? 0 : num(l.landRate);
-      const extra = l?.extra === '' || l?.extra == null ? 0 : num(l.extra);
+      const extra = esNota && recibida ? Number(recibida.extra_despacho_usd||0) : l?.extra === '' || l?.extra == null ? 0 : num(l.extra);
       if (!descripcion) return { error: `Línea ${n + 1}: falta la descripción` };
       const campos = { cbm, cajas, peso, tarifaMaritima, volumenTerrestre, tarifaTerrestre, extra };
       if (Object.values(campos).some((v) => !Number.isFinite(v) || v < 0)) return { error: `Línea ${n + 1}: los números deben ser válidos y no negativos` };
@@ -228,8 +286,10 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       if (!recibida && cbm === 0 && extra === 0 && !(montoAcordado > 0)) return { error: `Línea ${n + 1}: indica el CBM, un monto manual o un extra` };
 
       const fleteRecibido = recibida ? Number(recibida.flete) : null;
-      const item = { etiquetaId, descripcion, cajas, cbm: r3(cbm), peso: r2(peso), tarifaMaritima: r2(tarifaMaritima), volumenTerrestre: r3(volumenTerrestre), tarifaTerrestre: r2(tarifaTerrestre), extra: r2(extra), montoAcordado: montoAcordado != null ? r2(montoAcordado) : null, fleteRecibido };
-      items.push({ ...item, monto: montoLinea({ ...item, montoAcordado: fleteRecibido ?? item.montoAcordado }) });
+      const maquinaria = esNota && recibida ? Number(recibida.maquinaria_usd||0) : 0;
+      if(!Number.isFinite(maquinaria)||maquinaria<0)return {error:'Cargo de maquinaria inválido'};
+      const item = { etiquetaId, descripcion, cajas, cbm: r4(cbm), peso: r2(peso), tarifaMaritima: r2(tarifaMaritima), volumenTerrestre: r3(volumenTerrestre), tarifaTerrestre: r2(tarifaTerrestre), extra: r2(extra), maquinaria: r2(maquinaria), montoAcordado: montoAcordado != null ? r2(montoAcordado) : null, fleteRecibido };
+      items.push({ ...item, monto: r2(montoLinea({ ...item, montoAcordado: fleteRecibido ?? item.montoAcordado }) + item.maquinaria) });
     }
     return { items };
   }
@@ -281,7 +341,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       const r = await db.query(`SELECT e.id,e.numero,e.tipo_mercancia,e.cajas_en_china,
           CASE WHEN e.etiqueta_padre_id IS NOT NULL THEN e.cajas_packing_list END AS cajas_secundaria,
           e.cbm_real_china,e.tarifa_lcl_usd_cbm,${FLETE_ETIQUETA_SQL} AS flete
-        FROM etiquetas e WHERE e.cliente_id=$1 AND ${RECEPCION_FACTURABLE_SQL} AND ${NO_FACTURADA_SQL}
+        FROM etiquetas e WHERE e.cliente_id=$1 AND e.contenedor_id IS NULL AND ${RECEPCION_FACTURABLE_SQL} AND ${NO_FACTURADA_SQL}
         ORDER BY e.id`, [clienteId]);
       res.json(r.rows.map((e) => ({
         labelId: `l${e.id}`, number: e.numero, description: e.tipo_mercancia || e.numero,
@@ -291,12 +351,42 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudieron cargar las etiquetas' }); }
   });
 
+  app.get('/api/notas-cobro/contenedor/:id', auth, soloAdmin, async (req,res)=>{
+    try{
+      const id=intId(req.params.id);
+      if(db.isPostgres&&!db.isPostgres())return res.status(503).json({error:'Las notas por contenedor requieren PostgreSQL'});
+      const c=(await db.query("SELECT id,numero,estado,TO_CHAR(fecha_salida,'YYYY-MM-DD') AS fecha_salida FROM contenedores WHERE id=$1",[id])).rows[0];
+      if(!c) return res.status(404).json({error:'Contenedor no encontrado'});
+      const rows=(await db.query(`SELECT e.id,e.numero,e.tipo_mercancia,e.cliente_id,e.cbm_real_china,e.tarifa_lcl_usd_cbm,e.maquinaria_usd,e.extra_despacho_usd,COALESCE(e.cajas_en_china,CASE WHEN e.etiqueta_padre_id IS NOT NULL THEN e.cajas_packing_list END,0) AS cajas,${FLETE_ETIQUETA_SQL} AS flete,c.nombre,c.apellido,c.codigo_cliente,
+        (SELECT f.codigo FROM factura_items i JOIN facturas f ON f.id=i.factura_id WHERE i.etiqueta_id=e.id AND f.estado<>'anulada' LIMIT 1) AS facturada,
+        (SELECT f.id FROM facturas f WHERE f.cliente_id=e.cliente_id AND f.contenedor_id=e.contenedor_id AND f.estado<>'anulada' LIMIT 1) AS nota
+        FROM etiquetas e JOIN clientes c ON c.id=e.cliente_id WHERE e.contenedor_id=$1 AND NOT (e.tiene_subetiquetas AND COALESCE(e.cbm_real_china,0)=0 AND COALESCE(e.cajas_en_china,0)=0 AND EXISTS(SELECT 1 FROM etiquetas hija WHERE hija.etiqueta_padre_id=e.id)) ORDER BY e.cliente_id,e.id`,[id])).rows;
+      const clientes=new Map();
+      for(const e of rows) {
+        const g=clientes.get(e.cliente_id)||{clientId:'c'+e.cliente_id,name:[e.nombre,e.apellido].filter(Boolean).join(' '),code:e.codigo_cliente,existingNote:e.nota?String(e.nota):'',items:[]};
+        g.items.push({labelId:'l'+e.id,description:[e.numero,e.tipo_mercancia].filter(Boolean).join(' · ').slice(0,250),boxes:Number(e.cajas),cbm:Number(e.cbm_real_china),seaRate:Number(e.tarifa_lcl_usd_cbm),freight:Number(e.flete),machinery:Number(e.maquinaria_usd||0),extra:Number(e.extra_despacho_usd||0),facturada:e.facturada});
+        clientes.set(e.cliente_id,g);
+      }
+      res.json({number:c.numero,ready:salidaConfirmada(c,new Date().toISOString().slice(0,10)),departure:c.fecha_salida,clients:[...clientes.values()]});
+    }catch(e){console.error(e);res.status(500).json({error:'No se pudieron preparar las notas'});}
+  });
+  app.post('/api/notas-cobro/:id/enviada',auth,soloAdmin,async(req,res)=>{
+    try{
+      const id=intId(req.params.id);
+      const r=await db.query("UPDATE facturas SET nota_sent_at=COALESCE(nota_sent_at,CURRENT_TIMESTAMP) WHERE id=$1 AND contenedor_id IS NOT NULL AND estado<>'anulada' RETURNING id",[id]);
+      if(!r.rows.length)return res.status(404).json({error:'Nota activa no encontrada'});
+      await logAction(req.user.id,'Nota marcada como enviada','facturas',id,'Confirmación manual del operador');
+      res.json({ok:true});
+    }catch(e){console.error(e);res.status(500).json({error:'No se pudo marcar enviada'});}
+  });
+
   app.get('/api/facturas/:id', auth, async (req, res) => {
     try {
       const { f, error } = await cargarFactura(intId(req.params.id), req.user);
       if (error) return res.status(error[0]).json({ error: error[1] });
       const items = (await db.query('SELECT * FROM factura_items WHERE factura_id=$1 ORDER BY id', [f.id])).rows;
-      const pagos = (await db.query("SELECT id,TO_CHAR(fecha,'YYYY-MM-DD') AS fecha,monto,metodo,referencia,fecha_creacion FROM factura_pagos WHERE factura_id=$1 ORDER BY id", [f.id])).rows;
+      const proofColumn = f.contenedor_id && req.user.rol==='admin' ? ',comprobante_tipo AS proof_type' : '';
+      const pagos = (await db.query("SELECT id,TO_CHAR(fecha,'YYYY-MM-DD') AS fecha,monto,metodo,referencia,fecha_creacion"+proofColumn+" FROM factura_pagos WHERE factura_id=$1 ORDER BY id", [f.id])).rows;
       res.json({ ...facturaOut(f), items: items.map(itemOut), payments: pagos.map(pagoOut) });
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo cargar la factura' }); }
   });
@@ -306,12 +396,16 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     try {
       const b = req.body || {};
       const clienteId = intId(b.clientId);
-      const cliente = clienteId ? (await db.query('SELECT id,asesora_id,codigo_cliente,nombre FROM clientes WHERE id=$1', [clienteId])).rows[0] : null;
+      const cliente = clienteId ? (await db.query('SELECT id,asesora_id,codigo_cliente,nombre,apellido FROM clientes WHERE id=$1', [clienteId])).rows[0] : null;
       if (!cliente) return res.status(400).json({ error: 'Elige un cliente válido' });
-      const fechaFactura = fecha(b.date) || new Date().toISOString().slice(0, 10);
-      if (!Array.isArray(b.items) || !b.items.length || b.items.length > 100) {
-        return res.status(400).json({ error: 'Agrega entre 1 y 100 líneas por factura' });
+      const fechaFactura = b.containerId ? new Date().toISOString().slice(0,10) : fecha(b.date) || new Date().toISOString().slice(0, 10);
+      if (!Array.isArray(b.items) || !b.items.length || b.items.length > (b.containerId ? 1000 : 100)) {
+        return res.status(400).json({ error: 'Agrega entre 1 y 100 líneas por factura, o hasta 1000 por nota' });
       }
+      const contenedorId = b.containerId ? intId(b.containerId) : null;
+      if (contenedorId && db.isPostgres && !db.isPostgres()) return res.status(503).json({error:'Las notas por contenedor requieren PostgreSQL'});
+      if (b.containerId && !contenedorId) return res.status(400).json({error:'Contenedor inválido'});
+      if (contenedorId && b.items.some(i=>!i.labelId)) return res.status(400).json({error:'La nota agrupa etiquetas del contenedor; no admite líneas libres'});
       const vinculadas = b.items.filter((i) => i?.labelId);
       const ids = [...new Set(vinculadas.map((i) => intId(i.labelId)))].sort((a, b) => a - b);
       if (ids.some((id) => !id)) return res.status(400).json({ error: 'Etiqueta no válida' });
@@ -324,13 +418,23 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         await tx.query('ROLLBACK');
         return res.status(codigo).json({ error: mensaje });
       };
+      let contenedor = null;
+      if (contenedorId) {
+        contenedor = (await tx.query("SELECT id,numero,estado,TO_CHAR(fecha_salida,'YYYY-MM-DD') AS fecha_salida FROM contenedores WHERE id=$1 FOR UPDATE",[contenedorId])).rows[0];
+        if (!salidaConfirmada(contenedor,new Date().toISOString().slice(0,10))) return await rechazar(409,'Confirma la salida real de China antes de emitir la nota');
+        const existente = (await tx.query("SELECT codigo FROM facturas WHERE cliente_id=$1 AND contenedor_id=$2 AND estado<>'anulada'",[clienteId,contenedorId])).rows[0];
+        if (existente) return await rechazar(409,'Ya existe la nota '+existente.codigo+' para este cliente y contenedor. Si hay una etiqueta tardía, revisa la nota y su corrección; no emitas otra.');
+        const grupo = (await tx.query('SELECT e.id FROM etiquetas e WHERE e.cliente_id=$1 AND e.contenedor_id=$2 AND NOT (e.tiene_subetiquetas AND COALESCE(e.cbm_real_china,0)=0 AND COALESCE(e.cajas_en_china,0)=0 AND EXISTS(SELECT 1 FROM etiquetas hija WHERE hija.etiqueta_padre_id=e.id)) ORDER BY e.id FOR UPDATE',[clienteId,contenedorId])).rows.map(x=>Number(x.id));
+        if (grupo.length !== ids.length || grupo.some((id,i)=>id!==ids[i])) return await rechazar(409,'La nota debe incluir todas las etiquetas del cliente en este contenedor. Actualiza la lista.');
+      }
       // Bloquea en orden estable. La contabilidad no usa el CBM, tarifa ni monto que trae el navegador.
       for (const eid of ids) {
         await tx.query('UPDATE etiquetas SET fecha_actualizacion=fecha_actualizacion WHERE id=$1 AND cliente_id=$2', [eid, clienteId]);
-        const e = (await tx.query(`SELECT e.id,e.numero,e.asesora_id,e.cbm_real_china,e.tarifa_lcl_usd_cbm,e.cajas_en_china,
+        const e = (await tx.query(`SELECT e.id,e.numero,e.contenedor_id,e.asesora_id,e.cbm_real_china,e.tarifa_lcl_usd_cbm,e.maquinaria_usd,e.extra_despacho_usd,e.cajas_en_china,
             CASE WHEN e.etiqueta_padre_id IS NOT NULL THEN e.cajas_packing_list END AS cajas_secundaria,
             ${FLETE_ETIQUETA_SQL} AS flete FROM etiquetas e WHERE e.id=$1 AND e.cliente_id=$2`, [eid, clienteId])).rows[0];
-        if (!e) return await rechazar(400, 'Una etiqueta no pertenece a este cliente');
+        if (!e || (contenedorId && Number(e.contenedor_id)!==contenedorId)) return await rechazar(400, 'Una etiqueta no pertenece a este cliente y contenedor');
+        if (!contenedorId && e.contenedor_id) return await rechazar(409,'Esta etiqueta tiene contenedor. Emite la nota desde Facturar contenedor para no duplicar mínimos.');
         const dup = (await tx.query("SELECT f.codigo FROM factura_items fi JOIN facturas f ON f.id=fi.factura_id WHERE fi.etiqueta_id=$1 AND f.estado<>'anulada'", [eid])).rows[0];
         if (dup) return await rechazar(409, `Una etiqueta de este pedido ya está en la factura ${dup.codigo}`);
         if (!(Number(e.cbm_real_china) > 0 && Number(e.tarifa_lcl_usd_cbm) > 0 && Number(e.flete) > 0)) {
@@ -343,12 +447,19 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       for (const l of vinculadas) {
         const e = recepciones.get(intId(l.labelId));
         if ((l.cbm !== undefined && num(l.cbm) !== Number(e.cbm_real_china))
-          || (l.seaRate !== undefined && num(l.seaRate) !== Number(e.tarifa_lcl_usd_cbm))) {
-          return await rechazar(409, `Cambió el volumen o la tarifa de ${e.numero}. Vuelve a cargar las etiquetas antes de emitir.`);
+          || (l.seaRate !== undefined && num(l.seaRate) !== Number(e.tarifa_lcl_usd_cbm)) || (contenedorId && l.machinery !== undefined && num(l.machinery)!==Number(e.maquinaria_usd||0)) || (contenedorId && l.extra !== undefined && num(l.extra)!==Number(e.extra_despacho_usd||0))) {
+          return await rechazar(409, `Cambió el volumen, la tarifa o un cargo fijo de ${e.numero}. Vuelve a cargar las etiquetas antes de emitir.`);
         }
       }
-      const { items, error } = validarItems(b.items, recepciones);
+      const { items, error } = validarItems(b.items, recepciones, !!contenedor);
       if (error) return await rechazar(400, error);
+      let importes = null;
+      if (contenedor) {
+        // Los cargos fijos provienen de la etiqueta, separados de transporte y mínimo.
+        try { importes = notaImportes(items, b.minimumOverride == null ? null : {ajuste:num(b.minimumOverride),motivo:b.minimumReason}); }
+        catch(e){ return await rechazar(400,e.message); }
+        if (importes.minimo) items.push({etiquetaId:null,descripcion:'Ajuste mínimo de flete por cliente y contenedor',cajas:0,cbm:0,peso:0,tarifaMaritima:0,volumenTerrestre:0,tarifaTerrestre:0,extra:0,montoAcordado:importes.minimo,monto:importes.minimo});
+      }
       const total = r2(items.reduce((s, i) => s + i.monto, 0));
       const asesores = new Set([...responsables.values()].filter(Boolean));
       const asesoraId = (asesores.size === 1 ? [...asesores][0] : cliente.asesora_id) || null;
@@ -358,23 +469,29 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
         [clienteId, asesoraId, fechaFactura, fecha(b.orderDate), fecha(b.loadDate), fecha(b.eta), texto(b.address, 250), texto(b.shipping, 100), texto(b.paymentMethod, 100), texto(b.delivery, 100), texto(b.declaration, 100), texto(b.otherServices, 250), texto(b.notes, 2000), total, req.user.id]);
       const id = ins.rows[0].id;
-      const codigo = `F-${fechaFactura.slice(0, 4)}-${String(id).padStart(6, '0')}`;
+      const codigo = `${contenedor?'NC':'F'}-${fechaFactura.slice(0, 4)}-${String(id).padStart(6, '0')}`;
+      if (contenedor) await tx.query("UPDATE facturas SET contenedor_id=$1,contenedor_numero=$2,fecha_carga=$3,nota_minimo_original=$4,nota_minimo_motivo=$5 WHERE id=$6", [contenedorId,contenedor.numero,contenedor.fecha_salida,importes.minimoOriginal,b.minimumOverride == null ? null : texto(b.minimumReason,1000),id]);
       await tx.query('UPDATE facturas SET codigo=$1 WHERE id=$2', [codigo, id]);
       for (const i of items) {
-        const linea = [id, i.etiquetaId, i.descripcion, i.cajas, i.cbm, i.peso, i.tarifaMaritima, i.volumenTerrestre, i.tarifaTerrestre, i.extra, i.monto];
+        const linea = [id, i.etiquetaId, i.descripcion, i.cajas, i.cbm, i.peso, i.tarifaMaritima, i.volumenTerrestre, i.tarifaTerrestre, i.extra, i.monto,i.maquinaria||0];
         const conMonto = i.montoAcordado != null;
         if (conMonto) linea.push(i.montoAcordado);
         const { rows: [detalle] } = await tx.query(
-          `INSERT INTO factura_items(factura_id,etiqueta_id,descripcion,cajas,cbm,peso,tarifa_maritima,volumen_terrestre,tarifa_terrestre,extra,monto${conMonto ? ',monto_acordado' : ''})
+          `INSERT INTO factura_items(factura_id,etiqueta_id,descripcion,cajas,cbm,peso,tarifa_maritima,volumen_terrestre,tarifa_terrestre,extra,monto,maquinaria_usd${conMonto ? ',monto_acordado' : ''})
            VALUES(${linea.map((_, idx) => '$' + (idx + 1)).join(',')}) RETURNING id`, linea);
       }
+      if(contenedor){
+        const pdf = await generarNotaPdf(PDFKit,{codigo,fecha:fechaFactura,contenedor:contenedor.numero,salida:contenedor.fecha_salida,cliente:[cliente.nombre,cliente.apellido].filter(Boolean).join(' '),clienteCodigo:cliente.codigo_cliente,items,total,notaMinimo:importes.minimo,motivo:b.minimumOverride==null?null:texto(b.minimumReason,1000),observaciones:texto(b.notes,2000)});
+        await tx.query('UPDATE facturas SET nota_pdf=$1 WHERE id=$2',[pdf,id]);
+      }
       await tx.query('COMMIT');
-      await logAction(req.user.id, `Factura ${codigo} emitida`, 'facturas', id, `Cliente ${cliente.codigo_cliente || cliente.nombre}, total $${total.toFixed(2)}.`);
+      await logAction(req.user.id, `${contenedor?'Nota de cobro':'Factura'} ${codigo} emitida`, 'facturas', id, `Cliente ${cliente.codigo_cliente || cliente.nombre}, total $${total.toFixed(2)}.`);
       res.status(201).json({ id: String(id), codigo, total, commission: null });
     } catch (e) {
       if (tx) await tx.query('ROLLBACK').catch(() => {});
       console.error(e);
-      res.status(500).json({ error: 'No se pudo emitir la factura' });
+      if(e.code==='23505'&&e.constraint==='idx_nota_cliente_contenedor')return res.status(409).json({error:'Ya existe una nota para este cliente y contenedor'});
+      res.status(500).json({ error: 'No se pudo emitir el documento' });
     } finally {
       if (tx && typeof tx.release === 'function') tx.release();
     }
@@ -408,12 +525,15 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     await db.query('UPDATE facturas SET pagado=$1 WHERE id=$2', [r2(Number(s.t)), facturaId]);
   }
 
-  app.post('/api/facturas/:id/pagos', auth, soloAdmin, async (req, res) => {
+  app.post('/api/facturas/:id/pagos', auth, soloAdmin, solicitarComprobante, async (req, res) => {
     try {
       const { f, error } = await cargarFactura(intId(req.params.id), req.user);
       if (error) return res.status(error[0]).json({ error: error[1] });
       if (f.estado === 'anulada') return res.status(409).json({ error: 'La factura está anulada' });
+      const proof=req.file?.buffer||null, proofType=proof?tipoComprobante(proof):null;
+      if(proof&&(!f.contenedor_id||!proofType))return res.status(400).json({error:'Adjunta un comprobante PDF, JPEG o PNG válido de hasta 2 MB para esta nota'});
       const monto = num(req.body?.amount);
+      if (f.contenedor_id && !String(req.body?.method || '').trim()) return res.status(400).json({error:'Indica el método del abono'});
       if (!Number.isFinite(monto) || monto <= 0) return res.status(400).json({ error: 'El monto debe ser mayor que cero' });
       const dia = fecha(req.body?.date) || new Date().toISOString().slice(0, 10);
       // Transacción con la factura bloqueada: dos abonos simultáneos no pueden pasarse del saldo.
@@ -425,7 +545,8 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
         if(actual.estado==='anulada'){await tx.query('ROLLBACK');return res.status(409).json({error:'La factura está anulada'});}
         const saldo = r2(Number(actual.total) - Number(actual.abonado));
         if (r2(monto) > saldo + 0.005) { await tx.query('ROLLBACK'); return res.status(400).json({ error: `El abono supera el saldo pendiente ($${saldo.toFixed(2)})` }); }
-        await tx.query('INSERT INTO factura_pagos(factura_id,fecha,monto,metodo,referencia,creado_por) VALUES($1,$2,$3,$4,$5,$6)', [f.id, dia, r2(monto), texto(req.body?.method, 100), texto(req.body?.reference, 150), req.user.id]);
+        if(proof) await tx.query('INSERT INTO factura_pagos(factura_id,fecha,monto,metodo,referencia,creado_por,comprobante_tipo,comprobante) VALUES($1,$2,$3,$4,$5,$6,$7,$8)', [f.id,dia,r2(monto),texto(req.body?.method,100),texto(req.body?.reference,150),req.user.id,proofType,proof]);
+        else await tx.query('INSERT INTO factura_pagos(factura_id,fecha,monto,metodo,referencia,creado_por) VALUES($1,$2,$3,$4,$5,$6)', [f.id, dia, r2(monto), texto(req.body?.method, 100), texto(req.body?.reference, 150), req.user.id]);
         await tx.query('UPDATE facturas SET pagado=$1 WHERE id=$2', [r2(Number(actual.abonado) + r2(monto)), f.id]);
         await tx.query('COMMIT');
       } catch (e) {
@@ -437,6 +558,20 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       await logAction(req.user.id, `Pago de $${r2(monto).toFixed(2)} a ${f.codigo}`, 'facturas', f.id, texto(req.body?.reference, 150) || '');
       res.status(201).json({ ok: true });
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo registrar el pago' }); }
+  });
+
+  app.get('/api/facturas/:id/pagos/:pagoId/comprobante',auth,soloAdmin,async(req,res)=>{
+    try{
+      const {f,error}=await cargarFactura(intId(req.params.id),req.user);
+      if(error)return res.status(error[0]).json({error:error[1]});
+      if(!f.contenedor_id)return res.status(404).json({error:'Comprobante no encontrado'});
+      const p=(await db.query('SELECT comprobante_tipo,comprobante FROM factura_pagos WHERE id=$1 AND factura_id=$2',[intId(req.params.pagoId),f.id])).rows[0];
+      if(!p?.comprobante)return res.status(404).json({error:'Comprobante no encontrado'});
+      const ext={'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png'}[p.comprobante_tipo];
+      if(!ext)return res.status(409).json({error:'Tipo de comprobante no válido'});
+      res.setHeader('Content-Type',p.comprobante_tipo);res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Cache-Control','private, no-store');
+      res.setHeader('Content-Disposition',`attachment; filename="comprobante-${intId(req.params.pagoId)}.${ext}"`);return res.end(p.comprobante);
+    }catch(e){console.error(e);res.status(500).json({error:'No se pudo descargar el comprobante'});}
   });
 
   app.delete('/api/facturas/:id/pagos/:pagoId', auth, soloAdmin, async (req, res) => {
@@ -457,6 +592,14 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
   /** Genera el PDF de una factura ya cargada (fila de FACTURA_SQL) y lo envía por `res`. Lo usan la ruta con sesión y el enlace temporal. */
   async function servirPdf(res, f, disposicion = 'attachment') {
     try {
+      if(f.contenedor_id){
+        const pdf=(await db.query('SELECT nota_pdf FROM facturas WHERE id=$1',[f.id])).rows[0]?.nota_pdf;
+        if(!pdf)return res.status(409).json({error:'No se guardó el PDF original de esta nota'});
+        if(f.estado==='anulada')return res.status(409).json({error:'Nota anulada'});
+        res.setHeader('Content-Type','application/pdf');
+        res.setHeader('Content-Disposition',`${disposicion}; filename="${String(f.codigo).replace(/[^A-Za-z0-9_-]/g,'_')}.pdf"`);
+        return res.end(pdf);
+      }
       const items = (await db.query('SELECT * FROM factura_items WHERE factura_id=$1 ORDER BY id', [f.id])).rows.map(itemOut);
       const fo = facturaOut(f);
       const doc = new PDFKit({ size: 'A4', margin: 40 });
@@ -464,25 +607,37 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       res.setHeader('Content-Disposition', `${disposicion}; filename="${fo.codigo.replace(/[^A-Za-z0-9_-]/g, '_')}.pdf"`);
       doc.pipe(res);
       const usd = (n) => `$${Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const comprobanteUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:2*1024*1024,files:1,fields:8,fieldSize:4096}}).single('proof');
+function solicitarComprobante(req,res,next){
+  if(!req.is('multipart/form-data'))return next();
+  comprobanteUpload(req,res,err=>err?res.status(err.code==='LIMIT_FILE_SIZE'?413:400).json({error:'Comprobante inválido o mayor de 2 MB'}):next());
+}
+function tipoComprobante(buffer){
+  if(!Buffer.isBuffer(buffer)||!buffer.length||buffer.length>2*1024*1024)return null;
+  if(buffer.subarray(0,5).toString('ascii')==='%PDF-')return 'application/pdf';
+  if(buffer.subarray(0,3).equals(Buffer.from([0xff,0xd8,0xff])))return 'image/jpeg';
+  if(buffer.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'image/png';
+  return null;
+}
 
-      encabezadoPdf(doc, 'Factura de servicios');
+      encabezadoPdf(doc, fo.isNote ? 'Nota de cobro (no es factura fiscal)' : 'Factura de servicios');
       doc.fillColor('#001E52').font('Helvetica-Bold').fontSize(14).text(fo.codigo, 400, 40, { width: 155, align: 'right' });
       if (fo.status === 'anulada') doc.fillColor('#b4492b').fontSize(12).text('ANULADA', 400, 60, { width: 155, align: 'right' });
       doc.fillColor('#001E52').font('Helvetica').fontSize(10);
 
       let y = 100;
       const dato = (k, v, x) => { doc.font('Helvetica-Bold').text(`${k}: `, x, y, { continued: true }).font('Helvetica').text(v || '—', { width: 240 }); };
-      dato('Fecha de facturación', fo.date, 40); dato('Código de factura', fo.codigo, 310); y += 16;
+      dato(fo.isNote?'Fecha de emisión':'Fecha de facturación', fo.date, 40); dato(fo.isNote?'Código de nota':'Código de factura', fo.codigo, 310); y += 16;
       dato('Cliente', fo.clientName, 40); dato('Código de cliente', fo.clientCode, 310); y += 16;
       dato('Código de vendedor', fo.advisorCode, 40); dato('Teléfono', fo.clientPhone, 310); y += 16;
       dato('Fecha del pedido', fo.orderDate, 40); dato('Fecha de la carga', fo.loadDate, 310); y += 16;
-      dato('Llegada estimada', fo.eta, 40); dato('Dirección', fo.address, 310); y += 16;
+      dato(fo.isNote?'Contenedor':'Llegada estimada', fo.isNote?fo.containerNumber:fo.eta, 40); dato('Dirección', fo.address, 310); y += 16;
       dato('Método de envío', fo.shipping, 40); dato('Método de pago', fo.paymentMethod, 310); y += 16;
       dato('Modo de entrega', fo.delivery, 40); dato('Forma de declarar', fo.declaration, 310); y += 16;
       if (fo.otherServices) { dato('Otros servicios', fo.otherServices, 40); y += 16; }
 
       y += 10;
-      const cols = [[40, 24, '№'], [64, 150, 'Descripción'], [214, 40, 'Cajas'], [254, 55, 'CBM'], [309, 50, 'Peso kg'], [359, 62, '$/CBM'], [421, 62, 'Terrestre'], [483, 72, 'Monto']];
+      const cols = fo.isNote ? [[40,135,'Descripción'],[175,33,'Cajas'],[208,57,'CBM'],[265,60,'$/CBM'],[325,65,'Terrestre'],[390,75,'Maquinaria'],[465,90,'Monto']] : [[40, 24, '№'], [64, 150, 'Descripción'], [214, 40, 'Cajas'], [254, 55, 'CBM'], [309, 50, 'Peso kg'], [359, 62, '$/CBM'], [421, 62, 'Terrestre'], [483, 72, 'Monto']];
       doc.rect(40, y, 515, 18).fill('#001E52');
       doc.fillColor('#f2f5fa').font('Helvetica-Bold').fontSize(8.5);
       cols.forEach(([x, w, t]) => doc.text(t, x + 3, y + 5, { width: w - 6 }));
@@ -491,7 +646,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       items.forEach((i, n) => {
         if (y > 740) { doc.addPage(); y = 40; }
         const terrestre = i.landVolume * i.landRate + i.extra;
-        const fila = [String(n + 1), i.description, String(i.boxes), i.cbm.toFixed(3), i.weight ? i.weight.toFixed(2) : '—', usd(i.seaRate), terrestre ? usd(terrestre) : '—', usd(i.amount)];
+        const fila = fo.isNote ? [i.description,String(i.boxes),i.cbm.toFixed(4),usd(i.seaRate),i.landVolume?usd(i.landVolume*i.landRate):'—',i.extra?usd(i.extra):'—',usd(i.amount)] : [String(n + 1), i.description, String(i.boxes), i.cbm.toFixed(4), i.weight ? i.weight.toFixed(2) : '—', usd(i.seaRate), terrestre ? usd(terrestre) : '—', usd(i.amount)];
         cols.forEach(([x, w], k) => doc.text(fila[k], x + 3, y + 4, { width: w - 6, ellipsis: true, lineBreak: false }));
         y += 18;
         doc.moveTo(40, y).lineTo(555, y).strokeColor('#cdd6e3').lineWidth(0.5).stroke();
@@ -534,7 +689,7 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
       const url = `${baseUrl(req)}/f/${token}`;
       const fo = facturaOut(f);
       const numero = numeroWhatsapp(fo.clientPhone);
-      const mensaje = `Hola ${fo.clientName}, te compartimos tu factura ${fo.codigo} por ${usd(fo.total)}${fo.balance > 0.005 ? ` (saldo pendiente ${usd(fo.balance)})` : ' (pagada)'}. Puedes verla aquí (válido ${ENLACE_DIAS} días): ${url}`;
+      const mensaje = `Hola ${fo.clientName}, te compartimos tu ${fo.isNote?'nota de cobro':'factura'} ${fo.codigo} por ${usd(fo.total)}${fo.balance > 0.005 ? ` (saldo pendiente ${usd(fo.balance)})` : ' (pagada)'}. Puedes verla aquí (válido ${ENLACE_DIAS} días): ${url}`;
       await logAction(req.user.id, `Enlace de ${f.codigo} generado`, 'facturas', f.id, 'Para enviar por WhatsApp.');
       res.json({ url, days: ENLACE_DIAS, phone: numero, message: mensaje, whatsapp: numero ? `https://wa.me/${numero}?text=${encodeURIComponent(mensaje)}` : null });
     } catch (e) { console.error(e); res.status(500).json({ error: 'No se pudo generar el enlace' }); }
@@ -801,7 +956,15 @@ function registrar(app, { db, auth, intId, logAction, JWT_SECRET, PDFKit = PDFDo
     const porFactura = new Map();
     for (const it of items) { const l = porFactura.get(Number(it.factura_id)) || []; l.push(it.llegada || null); porFactura.set(Number(it.factura_id), l); }
     const r = new Map();
+    const contenedores = [...new Set(facturas.map(f=>f.contenedor_id).filter(Boolean))];
+    const reales = contenedores.length ? (await db.query("SELECT id,TO_CHAR(fecha_llegada,'YYYY-MM-DD') AS llegada FROM contenedores WHERE id=ANY($1::int[]) AND estado IN ('ve','done','closed')",[contenedores])).rows : [];
+    const porContenedor = new Map(reales.map(c=>[Number(c.id), c.llegada]));
     for (const f of facturas) {
+      if(f.contenedor_id){
+        const llegada=porContenedor.get(Number(f.contenedor_id));
+        r.set(Number(f.id), llegada && llegada<=hoy ? {llegada,segun:'contenedor'}:{llegada:null,segun:'por_llegar'});
+        continue;
+      }
       const llegadas = porFactura.get(Number(f.id));
       if (llegadas?.length) {
         r.set(Number(f.id), llegadas.some((x) => !x) ? { llegada: null, segun: 'por_llegar' } : { llegada: llegadas.sort().at(-1), segun: 'contenedor' });

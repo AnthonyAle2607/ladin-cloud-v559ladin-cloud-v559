@@ -16,7 +16,7 @@
   const aviso = (m) => toast(m);
   const fecha = (d) => (typeof fmtDate === 'function' ? fmtDate(d) : d || '—');
 
-  const ESTADO_PAGO = { pendiente: 'Pendiente', parcial: 'Parcial', pagada: 'Pagada', anulada: 'Anulada' };
+  const ESTADO_PAGO = { pendiente: 'Pendiente', enviada:'Enviada', parcial: 'Parcial', pagada: 'Pagada', anulada: 'Anulada' };
   const pillPago = (s) => `<span class="fx-pill ${esc(s)}">${esc(ESTADO_PAGO[s] || s)}</span>`;
   const ESTADO_COM = { pendiente: ['Pendiente', 'pendiente'], pagada: ['Pagada', 'pagada'], anulada: ['Anulada', 'anulada'] };
   const pillCom = (s) => `<span class="fx-pill ${ESTADO_COM[s]?.[1] || ''}">${esc(ESTADO_COM[s]?.[0] || s)}</span>`;
@@ -147,9 +147,9 @@
 
   function pintarFacturas() {
     const q = filtroTexto.trim().toLowerCase();
-    const filas = facturas.filter((f) => (!filtroAsesorFac || f.advisorId === filtroAsesorFac) && (!filtroEstado || f.paymentStatus === filtroEstado) && (!q || [f.codigo, f.clientName, f.clientCode, f.advisorName].join(' ').toLowerCase().includes(q)));
+    const filas = facturas.filter((f) => (!filtroAsesorFac || f.advisorId === filtroAsesorFac) && (!filtroEstado || f.paymentStatus === filtroEstado) && (!q || [f.codigo, f.clientName, f.clientCode, f.advisorName,f.containerNumber].join(' ').toLowerCase().includes(q)));
     $('fxFilas').innerHTML = filas.length
-      ? filas.map((f) => `<tr><td><span class="code-pill">${esc(f.codigo)}</span></td><td>${esc(fecha(f.date))}</td>
+      ? filas.map((f) => `<tr><td><span class="code-pill">${esc(f.codigo)}</span>${f.containerNumber?`<br><small>${esc(f.containerNumber)}</small>`:""}</td><td>${esc(fecha(f.date))}</td>
           <td><b>${esc(f.clientName)}</b><br><small class="fx-muted">${esc(f.clientCode)}</small></td><td>${esc(f.advisorName || '—')}${f.advisorCode ? `<br><small class="fx-muted">${esc(f.advisorCode)}</small>` : ''}</td>
           <td class="fx-num">${usd(f.total)}</td><td class="fx-num">${usd(f.paid)}</td><td class="fx-num">${f.status === 'anulada' ? '—' : usd(f.balance)}</td>
           <td>${pillPago(f.paymentStatus)}</td>
@@ -270,6 +270,54 @@
     pintarLineas();
   }
 
+  async function notaContenedor(id){
+    if(!isAdmin()) return;
+    let datos; try{datos=await api('/api/notas-cobro/contenedor/'+encodeURIComponent(id));}catch(e){return aviso(e.message);}
+    openModal('Facturar contenedor '+esc(datos.number),`
+      <div class="fx-box"><div><b>Salida real:</b> ${esc(fecha(datos.departure))}</div>
+      ${datos.ready?'':'<p class="fx-muted">Confirma la salida real antes de emitir.</p>'}
+      <div class="field"><label>Cliente</label><select id="ncCliente"><option value="">Selecciona un cliente</option>${datos.clients.map(c=>`<option value="${esc(c.clientId)}">${esc(c.code||'')} · ${esc(c.name)}</option>`).join('')}</select></div></div>
+      <div id="ncDetalle"></div>`,
+      '<button class="btn btn-secondary" id="modalCancel">Cerrar</button><button class="btn btn-primary" id="ncEmitir" disabled>Emitir nota</button>');
+    $('modalCancel').onclick=closeModal;
+    let items=[], cliente, minimo=0;
+    function recalcular(){
+      const cbm=items.reduce((s,i)=>s+Math.round(i.cbm*10000),0);
+      const flete=r2(items.reduce((s,i)=>s+i.freight,0));
+      minimo=cbm<1250?Math.max(0,r2(100-flete)):0;
+      const ajuste=$('ncMinimo')?.value;
+      const importe=ajuste===''||ajuste==null?minimo:num(ajuste);
+      if($('ncTotal'))$('ncTotal').textContent=usd(r2(items.reduce((s,i)=>s+r2(i.freight+num(i.landVolume)*num(i.landRate)+num(i.extra)+num(i.machinery)),0)+importe));
+      if($('ncMinimo'))$('ncMinimo').placeholder=String(minimo);
+    }
+    $('ncCliente').onchange=()=>{
+      cliente=datos.clients.find(x=>x.clientId===$('ncCliente').value);
+      $('ncEmitir').disabled=true;
+      if(!cliente){$('ncDetalle').innerHTML='';return;}
+      if(cliente.existingNote){
+        $('ncDetalle').innerHTML='<p>Ya existe una nota para este cliente y contenedor. Si hay una etiqueta tardía, revisa la nota y su corrección antes de emitir otros cargos.</p><button class="btn btn-secondary" id="ncVer">Ver nota existente</button>';
+        $('ncVer').onclick=()=>facturaDetalle(cliente.existingNote);return;
+      }
+      items=cliente.items.map(i=>({...i,landVolume:0,landRate:0}));
+      const bloqueado=items.some(i=>i.facturada||i.cbm<=0||i.seaRate<=0||i.freight<=0);
+      $('ncDetalle').innerHTML=`${bloqueado?'<p class="fx-muted">Hay etiquetas ya facturadas o sin recepción válida. Revisa antes de emitir una nota única.</p>':''}<div class="fx-scroll"><table class="fx-lines"><thead><tr><th>Etiqueta</th><th>CBM real</th><th>Tarifa marítima</th><th>Flete</th><th>Vol. terrestre</th><th>Tarifa terrestre</th><th>Extra USD</th><th>Maquinaria fija USD</th></tr></thead><tbody>${items.map((i,n)=>`<tr><td>${esc(i.description)}${i.facturada?' · '+esc(i.facturada):''}</td><td>${i.cbm.toFixed(4)}</td><td>${usd(i.seaRate)}</td><td>${usd(i.freight)}</td>${['landVolume','landRate'].map(k=>`<td><input data-nc-i="${n}" data-nc-k="${k}" type="number" min="0" step="any" value="0"></td>`).join('')}<td>${usd(i.extra)}</td><td>${usd(i.machinery)}</td></tr>`).join('')}</tbody></table></div>
+      <div class="fx-grid">${field('ncMinimo','Ajuste excepcional del mínimo (USD; dejar en blanco para automático)','', 'number','min="0" step="0.01"')}${field('ncMotivo','Motivo obligatorio si ajustas el mínimo','','text','maxlength="1000"')}</div>
+      <div class="fx-total"><span>Total nota</span><b id="ncTotal">$0.00</b></div>`;
+      document.querySelectorAll('[data-nc-i]').forEach(x=>x.oninput=()=>{items[+x.dataset.ncI][x.dataset.ncK]=x.value;recalcular();});
+      $('ncMinimo').oninput=recalcular;
+      recalcular();
+      $('ncEmitir').disabled=bloqueado||!datos.ready||!items.length;
+    };
+    $('ncEmitir').onclick=async()=>{
+      if(!cliente||!items.length)return;
+      const ajuste=$('ncMinimo').value;
+      if(ajuste!==''&&(!$('ncMotivo').value.trim()||num(ajuste)<0||num(ajuste)>minimo))return aviso('Indica un ajuste válido y su motivo.');
+      const boton=$('ncEmitir');boton.disabled=true;
+      try{const r=await api('/api/facturas',{method:'POST',body:JSON.stringify({clientId:cliente.clientId,containerId:id,items,minimumOverride:ajuste===''?null:ajuste,minimumReason:$('ncMotivo').value})});aviso('Nota '+r.codigo+' emitida por '+usd(r.total));await facturaDetalle(r.id);}
+      catch(e){aviso(e.message);boton.disabled=false;}
+    };
+  }
+
   /* ---------- Detalle de factura ---------- */
 
   async function facturaDetalle(id) {
@@ -277,7 +325,7 @@
     try { f = await api(`/api/facturas/${encodeURIComponent(id)}`); } catch (e) { return aviso(e.message); }
     const admin = isAdmin();
     const puedePagar = admin && f.status !== 'anulada' && f.balance > 0.005;
-    openModal(`Factura ${esc(f.codigo)}`, `
+    openModal(`${f.isNote?'Nota de cobro':'Factura'} ${esc(f.codigo)}`, `
       <div class="fx-box">
         <div class="fx-grid">
           <div><b>Cliente</b><br>${esc(f.clientName)} <span class="code-pill">${esc(f.clientCode)}</span></div>
@@ -285,24 +333,25 @@
           <div><b>Fecha</b><br>${esc(fecha(f.date))}</div>
           <div><b>Estado</b><br>${pillPago(f.paymentStatus)}</div>
           <div><b>Pedido / carga</b><br>${esc(fecha(f.orderDate))} / ${esc(fecha(f.loadDate))}</div>
-          <div><b>Llegada estimada</b><br>${esc(fecha(f.eta))}</div>
+          ${f.isNote?`<div><b>Contenedor</b><br>${esc(f.containerNumber)} · Cobro desde llegada real</div>`:`<div><b>Llegada estimada</b><br>${esc(fecha(f.eta))}</div>`}
           <div><b>Envío</b><br>${esc(f.shipping || '—')} · ${esc(f.address || '—')}</div>
           <div><b>Pago / entrega</b><br>${esc(f.paymentMethod || '—')} · ${esc(f.delivery || '—')}</div>
         </div>
         ${f.notes ? `<p class="fx-muted" style="margin:8px 0 0">${esc(f.notes)}</p>` : ''}
       </div>
-      <div class="fx-scroll"><table class="table"><thead><tr><th>Descripción</th><th class="fx-num">Cajas</th><th class="fx-num">CBM</th><th class="fx-num">$/CBM</th><th class="fx-num">Terrestre</th><th class="fx-num">Extra</th><th class="fx-num">Monto</th></tr></thead><tbody>
-        ${f.items.map((i) => `<tr><td>${esc(i.description)}</td><td class="fx-num">${i.boxes}</td><td class="fx-num">${i.cbm.toFixed(3)}</td><td class="fx-num">${i.agreedAmount != null ? `${usd(i.agreedAmount)} <small class="fx-muted">acordado</small>` : usd(i.seaRate)}</td><td class="fx-num">${i.landVolume ? `${i.landVolume} × ${usd(i.landRate)}` : '—'}</td><td class="fx-num">${i.extra ? usd(i.extra) : '—'}</td><td class="fx-num"><b>${usd(i.amount)}</b></td></tr>`).join('')}
+      <div class="fx-scroll"><table class="table"><thead><tr><th>Descripción</th><th class="fx-num">Cajas</th><th class="fx-num">CBM</th><th class="fx-num">$/CBM</th><th class="fx-num">Terrestre</th><th class="fx-num">Extra</th>${f.isNote?'<th class="fx-num">Maquinaria</th>':''}<th class="fx-num">Monto</th></tr></thead><tbody>
+        ${f.items.map((i) => `<tr><td>${esc(i.description)}</td><td class="fx-num">${i.boxes}</td><td class="fx-num">${i.cbm.toFixed(4)}</td><td class="fx-num">${i.agreedAmount != null ? `${usd(i.agreedAmount)} <small class="fx-muted">acordado</small>` : usd(i.seaRate)}</td><td class="fx-num">${i.landVolume ? `${i.landVolume} × ${usd(i.landRate)}` : '—'}</td><td class="fx-num">${i.extra ? usd(i.extra) : '—'}</td>${f.isNote?`<td class="fx-num">${i.machinery?usd(i.machinery):'—'}</td>`:''}<td class="fx-num"><b>${usd(i.amount)}</b></td></tr>`).join('')}
       </tbody></table></div>
       <div class="fx-total"><span>Total</span><b>${usd(f.total)}</b></div>
       <div class="fx-total" style="font-size:16px"><span>Pagado ${usd(f.paid)} · Saldo</span><b style="font-size:24px">${usd(f.balance)}</b></div>
       <div class="fx-box" style="margin-top:12px"><h3>Pagos</h3>
-        ${f.payments.length ? f.payments.map((p) => `<div class="fx-rule-row"><span>${esc(fecha(p.date))} · <b>${usd(p.amount)}</b> ${p.method ? '· ' + esc(p.method) : ''} ${p.reference ? '· ' + esc(p.reference) : ''}</span>${admin && f.status !== 'anulada' ? `<button class="btn btn-secondary btn-sm" data-borrar-pago="${esc(p.id)}">Eliminar</button>` : ''}</div>`).join('') : '<span class="fx-muted">Sin pagos registrados.</span>'}
-        ${puedePagar ? `<div class="fx-grid" style="margin-top:10px">${field('fxPMonto', 'Monto del abono', f.balance, 'number', 'min="0" step="0.01"')}${field('fxPFecha', 'Fecha', hoy(), 'date')}${field('fxPMetodo', 'Método', '', 'text', 'maxlength="100" placeholder="Zelle, transferencia…"')}${field('fxPRef', 'Referencia', '', 'text', 'maxlength="150"')}</div><div class="row" style="margin-top:8px"><button class="btn btn-primary btn-sm" id="fxPagar">Registrar abono</button></div>` : ''}
+        ${f.payments.length ? f.payments.map((p) => `<div class="fx-rule-row"><span>${esc(fecha(p.date))} · <b>${usd(p.amount)}</b> ${p.method ? '· ' + esc(p.method) : ''} ${p.reference ? '· ' + esc(p.reference) : ''}</span>${admin && p.proofType ? `<button class="btn btn-secondary btn-sm" data-nc-proof="${esc(p.id)}" data-nc-type="${esc(p.proofType)}">Comprobante</button>` : ''}${admin && f.status !== 'anulada' ? `<button class="btn btn-secondary btn-sm" data-borrar-pago="${esc(p.id)}">Eliminar</button>` : ''}</div>`).join('') : '<span class="fx-muted">Sin pagos registrados.</span>'}
+        ${puedePagar ? `<div class="fx-grid" style="margin-top:10px">${field('fxPMonto', 'Monto del abono', f.balance, 'number', 'min="0" step="0.01"')}${field('fxPFecha', 'Fecha', hoy(), 'date')}${field('fxPMetodo', 'Método', '', 'text', 'maxlength="100" placeholder="Binance, móvil, efectivo, transferencia…"')}${field('fxPRef', 'Referencia', '', 'text', 'maxlength="150"')}${f.isNote?'<div class="field"><label for="ncProof">Comprobante (opcional, máx. 2 MB)</label><input id="ncProof" type="file" accept="application/pdf,image/jpeg,image/png"></div>':''}</div><div class="row" style="margin-top:8px"><button class="btn btn-primary btn-sm" id="fxPagar">Registrar abono</button></div>` : ''}
       </div>`,
-      `<button class="btn btn-secondary" id="modalCancel">Cerrar</button><button class="btn btn-secondary" id="fxPdf">Descargar PDF</button>${admin && f.status !== 'anulada' ? '<button class="btn btn-secondary" id="fxWsp">Enviar por WhatsApp</button><button class="btn btn-secondary" id="fxAnular">Anular factura</button>' : ''}`);
+      `<button class="btn btn-secondary" id="modalCancel">Cerrar</button><button class="btn btn-secondary" id="fxPdf">Descargar PDF</button>${admin && f.status !== 'anulada' ? '<button class="btn btn-secondary" id="fxWsp">Enviar por WhatsApp</button><button class="btn btn-secondary" id="fxAnular">Anular</button>' : ''}${admin&&f.isNote&&!f.sentAt&&f.status!=='anulada'?'<button class="btn btn-secondary" id="ncEnviada">Marcar enviada</button>':''}`);
     $('modalCancel').onclick = closeModal;
     $('fxPdf').onclick = () => descargarPdf(f.id, f.codigo);
+    $('ncEnviada')?.addEventListener('click',async()=>{try{await api('/api/notas-cobro/'+encodeURIComponent(f.id)+'/enviada',{method:'POST'});aviso('Nota marcada como enviada');facturaDetalle(f.id);if(currentView==='billing')mostrarFacturacion();}catch(e){aviso(e.message);}});
     $('fxWsp')?.addEventListener('click', async () => {
       try {
         const r = await api(`/api/facturas/${encodeURIComponent(f.id)}/enlace`, { method: 'POST' });
@@ -310,13 +359,18 @@
       } catch (e) { aviso(e.message); }
     });
     $('fxPagar')?.addEventListener('click', async () => {
+      const btn=$('fxPagar');if(btn.disabled)return;btn.disabled=true;
       try {
-        await api(`/api/facturas/${encodeURIComponent(f.id)}/pagos`, { method: 'POST', body: JSON.stringify({ amount: $('fxPMonto').value, date: $('fxPFecha').value, method: $('fxPMetodo').value, reference: $('fxPRef').value }) });
+        const pago={amount:$('fxPMonto').value,date:$('fxPFecha').value,method:$('fxPMetodo').value,reference:$('fxPRef').value};
+        const archivo=$('ncProof')?.files?.[0];let body=JSON.stringify(pago);
+        if(archivo){if(archivo.size>2*1024*1024)throw new Error('El comprobante no puede superar 2 MB');body=new FormData();for(const [k,v] of Object.entries(pago))body.append(k,v);body.append('proof',archivo);}
+        await api(`/api/facturas/${encodeURIComponent(f.id)}/pagos`, {method:'POST',body});
         aviso('Abono registrado');
         facturaDetalle(f.id);
         if (currentView === 'billing') mostrarFacturacion(); else if(currentView === 'fcl') renderView();
-      } catch (e) { aviso(e.message); }
+      } catch (e) { aviso(e.message);btn.disabled=false; }
     });
+    document.querySelectorAll('[data-nc-proof]').forEach(b=>b.onclick=async()=>{try{const blob=await pedirArchivo(`/api/facturas/${encodeURIComponent(f.id)}/pagos/${encodeURIComponent(b.dataset.ncProof)}/comprobante`);const ext={'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png'}[b.dataset.ncType]||'bin';const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='comprobante-'+b.dataset.ncProof+'.'+ext;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);}catch(e){aviso(e.message);}});
     document.querySelectorAll('[data-borrar-pago]').forEach((b) => (b.onclick = async () => {
       if (!confirm('¿Eliminar este abono? El saldo de la factura se recalcula.')) return;
       try { await api(`/api/facturas/${encodeURIComponent(f.id)}/pagos/${encodeURIComponent(b.dataset.borrarPago)}`, { method: 'DELETE' }); facturaDetalle(f.id); if (currentView === 'billing') mostrarFacturacion(); else if(currentView === 'fcl') renderView(); } catch (e) { aviso(e.message); }
@@ -828,10 +882,11 @@ Clave: ${claveMostrada}`).then(() => aviso('Copiado'), () => aviso('No se pudo c
         reservarNumero();
       }
     }
-    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mSeaRateLcl', 'Precio de venta LCL, incluidos extras (USD por m³)', etq?.seaRateLcl ?? '', 'number', 'min="0.01" max="9999999.99" step="0.01" placeholder="Ej.: 660"')}
+    const html = `<div class="fx-box" id="fxCostoEtq" style="margin:0 0 12px"><div class="fx-grid">${field('mSeaRateLcl', 'Precio de flete LCL (USD por m³)', etq?.seaRateLcl ?? '', 'number', 'min="0.01" max="9999999.99" step="0.01" placeholder="Ej.: 660"')}
+        ${isAdmin()?field('mDispatchExtra','Extra de despacho · cargo fijo USD',etq?.dispatchExtraUsd??0,'number','min="0" max="9999999.99" step="0.01"')+field('mMachinery','Maquinaria · cargo fijo USD',etq?.machineryUsd??0,'number','min="0" max="9999999.99" step="0.01"'):''}
         ${field('mClientCost', 'Total cotizado (USD, solo referencia)', etq?.clientCost ?? '', 'number', 'min="0" step="0.01" placeholder="Ej.: 1240"')}
         <div class="field"><label for="mArea">Destino del shipping mark</label><select id="mArea"><option value="">Selecciona el estado de destino</option></select></div></div>
-      <small class="fx-muted">La comisión LCL es el 5 % de los m³ recibidos × (precio de venta − $480). Sin tarifa propia se usan $660/m³. Solo se factura el CBM real recibido en almacén a esta tarifa. El total cotizado y el Packing List se conservan como referencia.</small></div>`;
+      <small class="fx-muted">La comisión LCL es el 5 % de los m³ recibidos × (precio de venta − $480). Para emitir la nota debes registrar la tarifa. Solo se factura el CBM real recibido a esta tarifa. Los cargos fijos se suman una vez por shipping mark y no forman parte del cálculo de comisión. Si una tarifa anterior ya incluía extras, revísala antes de agregar un cargo fijo.</small></div>`;
     const asesora = $('fxAsesoraEtq');
     if (asesora) asesora.insertAdjacentHTML('afterend', html);
     else (cuerpo.querySelector('.modal-intro') || cuerpo).insertAdjacentHTML(cuerpo.querySelector('.modal-intro') ? 'afterend' : 'afterbegin', html);
@@ -905,5 +960,5 @@ Clave: ${claveMostrada}`).then(() => aviso('Copiado'), () => aviso('No se pudo c
     };
     pintar();
   }
-  window.Facturacion = { ver: facturaDetalle, pdf: descargarPdf };
+  window.Facturacion = { ver: facturaDetalle, pdf: descargarPdf, contenedor: notaContenedor };
 })();
