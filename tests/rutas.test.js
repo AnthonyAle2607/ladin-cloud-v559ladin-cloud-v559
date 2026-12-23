@@ -55,6 +55,20 @@ test('configuración, roles y salidas repetidas',async()=>{
  assert.equal((await request('/rutas/'+r1.id,4)).status,403);assert.equal((await ok('/rutas',4)).length,0);
  assert.equal((await ok('/rutas/config',3)).usuarios.length,0);
 });
+test('ruta sin campos obligatorios y plantilla borrable sin afectar histórico',async()=>{
+ const p=await ok('/rutas/plantillas',2,'POST',{nombre:'Borrable',estados:['Miranda']});
+ await ok('/rutas/plantillas/'+p.id,2,'DELETE',{});
+ const used=(await ok('/rutas/config',2)).plantillas.find(x=>x.nombre==='Miranda');
+ assert.equal((await request('/rutas/plantillas/'+used.id,2,'DELETE',{})).status,409);
+ const route=await ok('/rutas',2,'POST',{nombre:'Andes',bloqueCbm:10,tipoCamion:'NPR',cantidadCamiones:2});
+ assert.equal(route.salida,null);assert.equal(route.plazo,null);assert.equal(route.plantilla_id,null);
+ assert.equal(Number(route.bloque_cbm),10);assert.equal(route.cantidad_camiones,2);
+ const a=(await ok('/rutas/config',2)).almacenes[0];
+ await ok('/rutas/'+route.id+'/plan',2,'PUT',{almacenId:a.id,salida:'2027-01-01T08:00:00-04:00',diasRuta:2});
+ const d=await ok('/rutas/'+route.id,2);assert.equal(new Date(d.ruta.plazo).toISOString(),'2027-01-03T12:00:00.000Z');
+ await ok('/rutas/'+r2.id+'/plan',2,'PUT',{almacenId:a.id,salida:'2026-12-01T08:00:00-04:00',diasRuta:'',bloqueCbm:10,tipoCamion:'750',cantidadCamiones:2});
+ const legacy=await ok('/rutas/'+r2.id,2);assert.equal(new Date(legacy.ruta.plazo).toISOString(),'2026-12-02T22:00:00.000Z');assert.equal(Number(legacy.ruta.bloque_cbm),10);assert.equal(legacy.ruta.tipo_camion,'750');
+});
 test('ETA año/mes, familias y destino independiente',async()=>{
  const dec=await ok('/rutas/candidatos?eta=2026-12',2),jan=await ok('/rutas/candidatos?eta=2027-01',2);
  assert(!dec.some(c=>c.id===7||c.id===6));assert(dec.some(c=>c.id===8));assert.deepEqual(jan.map(c=>c.id),[6]);
@@ -129,7 +143,7 @@ test('pantalla real con API PostgreSQL: planificación, móvil y almacén restri
   await page.locator('#rtConfig').click();await page.locator('#rtTemplate').click();await page.locator('#rtTemplateName').fill('Carabobo');await page.locator('input[name=rtZone][value=Carabobo]').check();await page.locator('#rtSave').click();await page.waitForSelector('#modal.show',{state:'hidden'});
   assert((await ok('/rutas/config')).plantillas.some(p=>p.nombre==='Carabobo'));
   await page.locator('#rtNew').click();await page.locator('#rtName').fill('Miranda navegador');await page.locator('#rtDeparture').fill('2027-01-10T08:00');await page.locator('#rtDue').fill('2027-01-10T18:00');
-  await page.locator('#rtTemplateId').selectOption({label:'Miranda'});await page.locator('#rtSave').click();await page.waitForSelector('#modal.show',{state:'hidden'});
+  await page.locator('#rtTemplateId').selectOption({label:'Miranda'});await page.locator('#rtWarehouseId').selectOption({label:'Almacén Caracas'});await page.locator('#rtSave').click();await page.waitForSelector('#modal.show',{state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('.rt-route[aria-pressed=true] strong')?.textContent==='Miranda navegador');
   await page.locator('[data-rt-select="4"]').check();await page.locator('#rtAssign').click();await page.waitForSelector('.rt-item [data-rt-receive]');
   await page.locator('.rt-item [data-rt-receive]').click();await page.locator('#rtCbm').fill('1.25');await page.locator('#rtSave').click();await page.waitForFunction(()=>document.querySelector('.rt-item')?.textContent.includes('1,25 m³'));
