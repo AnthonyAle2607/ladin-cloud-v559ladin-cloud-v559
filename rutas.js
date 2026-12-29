@@ -198,21 +198,23 @@ function registrar(app, { db, auth }) {
    if(!(await q.query('SELECT id FROM rutas_almacenes WHERE id=$1',[warehouseId])).rows.length)fail('Almacén no válido');
    if((await q.query('SELECT i.id FROM rutas_items i JOIN rutas_recepciones rx ON rx.etiqueta_id=i.etiqueta_id WHERE i.ruta_id=$1 AND i.activo=TRUE AND rx.almacen_id<>$2 LIMIT 1',[r.id,warehouseId])).rows.length)fail('Hay recepciones en otro almacén',409);
   }
-  const deadline=departure&&days?new Date(Date.parse(departure)+days*86400000).toISOString():r.plazo;
+  const deadline=b.plazo?fecha(b.plazo):departure&&days?new Date(Date.parse(departure)+days*86400000).toISOString():r.plazo;
   if(departure&&deadline&&Date.parse(deadline)<Date.parse(departure))fail('El plazo no puede ser anterior a la salida');
   let limit=r.bloque_cbm,truck=r.tipo_camion,trucks=r.cantidad_camiones;
+  // Almacén asignado: ruta() verifica alcance y el plan sigue bloqueado tras movimientos.
+  // El almacén puede completar transporte, pero no alterar almacén ni capacidad de planificación.
   if(MANAGERS.includes(req.user.rol)){
    if(b.bloqueCbm!=null&&b.bloqueCbm!=='')limit=Number(b.bloqueCbm);
-   if(b.tipoCamion!==undefined)truck=b.tipoCamion||null;
-   if(b.cantidadCamiones!==undefined)trucks=b.cantidadCamiones==null||b.cantidadCamiones===''?null:Number(b.cantidadCamiones);
    if(!Number.isFinite(Number(limit))||Number(limit)<0.0001||Number(limit)>1000000||Math.abs(Math.round(Number(limit)*10000)-Number(limit)*10000)>1e-6)fail('Capacidad de bloque no válida');
-   if(truck&&!['NPR','750','600'].includes(truck))fail('Tipo de camión no válido');
-   if(trucks!==null&&(!Number.isInteger(trucks)||trucks<1||trucks>1000))fail('Cantidad de camiones no válida');
   }
+  if(b.tipoCamion!==undefined)truck=b.tipoCamion||null;
+  if(b.cantidadCamiones!==undefined)trucks=b.cantidadCamiones==null||b.cantidadCamiones===''?null:Number(b.cantidadCamiones);
+  if(truck&&!['NPR','750','600'].includes(truck))fail('Tipo de camión no válido');
+  if(trucks!==null&&(!Number.isInteger(trucks)||trucks<1||trucks>1000))fail('Cantidad de camiones no válida');
   await q.query('UPDATE rutas SET salida=$1,dias_ruta=$2,plazo=$3,almacen_id=$4,bloque_cbm=$5,tipo_camion=$6,cantidad_camiones=$7 WHERE id=$8',[departure,days,deadline,warehouseId,limit,truck,trucks,r.id]);
   const items=(await q.query('SELECT * FROM rutas_items WHERE ruta_id=$1 AND activo=TRUE AND plazo_propio=FALSE FOR UPDATE',[r.id])).rows;
   for(const i of items){await q.query('UPDATE rutas_items SET plazo=$1,version=version+1 WHERE id=$2',[deadline,i.id]);if(String(deadline)!==String(i.plazo))await resolver(q,req.user,i.id,'Plan de ruta actualizado',true);}
-  await audit(q,req.user.id,r.id,null,'plan_actualizado',`Salida: ${departure||'pendiente'}, días: ${days||'pendientes'}`);return {ok:true};
+  await audit(q,req.user.id,r.id,null,'plan_actualizado',`Salida: ${departure||'pendiente'}, días: ${days||'pendientes'}, plazo: ${deadline||'pendiente'}, camión: ${truck||'pendiente'}, cantidad: ${trucks??'pendiente'}`);return {ok:true};
  })));
  app.put('/api/rutas/:id/plazo', auth, manager, wrap(req => tx(db, async q => {
   const r = await ruta(q, req.user, req.params.id, true), deadline = fecha(req.body.plazo), reason = texto(req.body.motivo, 1000, 'Motivo');
