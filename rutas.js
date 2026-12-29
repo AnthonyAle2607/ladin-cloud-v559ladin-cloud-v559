@@ -126,8 +126,8 @@ function registrar(app, { db, auth }) {
   const warehouses=(await q.query('SELECT id FROM rutas_almacenes ORDER BY id')).rows;
   const warehouseId=b.almacenId ? id(b.almacenId) : warehouses.length===1 ? warehouses[0].id : null;
   if (warehouseId && !warehouses.some(w=>Number(w.id)===Number(warehouseId))) fail('Almacén no válido');
-  const count = template ? Number((await q.query('SELECT COUNT(*) AS n FROM rutas WHERE plantilla_id=$1', [template.id])).rows[0].n) + 1 : null;
-  const name = b.nombre ? texto(b.nombre,150,'Nombre') : template ? `${template.nombre} ${count}` : 'Ruta de entrega';
+  // Identificamos cada salida por su ID; el nombre de la zona no necesita un contador.
+  const name = b.nombre ? texto(b.nombre,150,'Nombre') : template ? template.nombre : 'Ruta de entrega';
   const limit=b.bloqueCbm==null||b.bloqueCbm===''?5:Number(b.bloqueCbm);
   if(!Number.isFinite(limit)||limit<0.0001||limit>1000000||Math.abs(Math.round(limit*10000)-limit*10000)>1e-6)fail('Capacidad de bloque no válida');
   const truck=b.tipoCamion||null, trucks=b.cantidadCamiones==null||b.cantidadCamiones===''?null:Number(b.cantidadCamiones);
@@ -139,7 +139,7 @@ function registrar(app, { db, auth }) {
  app.get('/api/rutas', auth, operativo, wrap(async req => {
   await revisarVencimientos(db);
   const wid = req.user.rol === 'almacen' ? await wh(db, req.user) : null;
-  return (await db.query(`SELECT r.*,a.nombre AS almacen,p.estados,
+  return (await db.query(`SELECT r.*,a.nombre AS almacen,p.estados,p.nombre AS plantilla_nombre,
    (SELECT COUNT(*) FROM rutas_items i WHERE i.ruta_id=r.id AND i.estado<>'desasignada') AS envios,
    (SELECT COUNT(*) FROM rutas_items i WHERE i.ruta_id=r.id AND i.estado='entregada') AS entregados,
    (SELECT COUNT(*) FROM rutas_alertas al JOIN rutas_items i ON i.id=al.item_id WHERE i.ruta_id=r.id AND al.resuelta_en IS NULL) AS alertas
