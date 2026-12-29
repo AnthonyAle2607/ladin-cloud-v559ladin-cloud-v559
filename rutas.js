@@ -96,7 +96,7 @@ function registrar(app, { db, auth }) {
  app.get('/api/rutas/candidatos', auth, manager, wrap(async req => {
   const month = String(req.query.eta || ''); if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) fail('El filtro ETA debe incluir año y mes');
   const rows = (await db.query(`SELECT e.id,e.numero,e.area_destino AS estado,e.tipo_mercancia,
-   c.nombre AS cliente,co.id AS contenedor_id,co.numero AS contenedor,co.fecha_estimada AS eta,d.ciudad,d.direccion,
+   c.id AS cliente_id,c.nombre AS cliente,co.id AS contenedor_id,co.numero AS contenedor,co.fecha_estimada AS eta,d.ciudad,d.direccion,
    e.cbm_packing_list AS cbm_previsto,rx.cbm AS cbm_confirmado,rx.almacen_id AS recibido_almacen
    FROM etiquetas e JOIN clientes c ON c.id=e.cliente_id LEFT JOIN contenedores co ON co.id=e.contenedor_id
    LEFT JOIN rutas_destinos d ON d.etiqueta_id=e.id LEFT JOIN rutas_recepciones rx ON rx.etiqueta_id=e.id

@@ -88,7 +88,7 @@ test('canonical map alias and text state stay synchronized; missing state is ret
  f.get('rtState','Distrito Capital').onclick();
  assert.match(panel(f),/data-rt-map-state="Distrito Capital" role="button" tabindex="0" aria-pressed="true"/);
  assert.match(f.state.html,/data-rt-select="9"/);
- f.get('rtMapReset','').onclick();assert.match(f.state.html,/data-rt-select="10"/);
+ f.get('rtMapReset','').onclick();assert.match(f.state.html,/data-rt-client="mark:10"/);
  assert.match(panel(f),/1 sin estado cartografiable/);
 });
 test('warehouse is not given map or unassigned candidate data',async()=>{
