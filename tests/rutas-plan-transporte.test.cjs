@@ -6,7 +6,7 @@ const vm=require('node:vm');
 const source=readFileSync(join(__dirname,'../public/rutas.js'),'utf8');
 const backend=readFileSync(join(__dirname,'../rutas.js'),'utf8');
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function apiFixture({warehouse=10,initial={},started=false,movement=false}={}){
+function apiFixture({warehouse=10,initial={},started=false,movement=false,template=null}={}){
  const handlers=new Map(),module={exports:{}},queries=[];
  const ctx=vm.createContext({require:name=>name==='./areas'?{estadoValido:x=>x}:require(name),module,exports:module.exports,console,Buffer});
  vm.runInContext(backend,ctx);
@@ -18,6 +18,7 @@ function apiFixture({warehouse=10,initial={},started=false,movement=false}={}){
   if(/SELECT almacen_id FROM rutas_almacen_usuarios/.test(sql))return {rows:[{almacen_id:warehouse}]};
   if(/SELECT id FROM rutas_items WHERE ruta_id=\$1 AND estado NOT IN/.test(sql))return {rows:started?[{id:1}]:[]};
   if(/UNION ALL SELECT id FROM rutas_historial/.test(sql))return {rows:movement?[{id:1}]:[]};
+  if(/SELECT \* FROM rutas_plantillas WHERE/.test(sql))return {rows:template?[template]:[]};
   if(/SELECT id FROM rutas_almacenes/.test(sql))return {rows:[{id:10}]};
   if(/INSERT INTO rutas\(/.test(sql))return {rows:[{id:99}]};
   if(/SELECT \* FROM rutas_items WHERE ruta_id=.*plazo_propio=FALSE/.test(sql))return {rows:[{id:7,plazo:null}]};
@@ -91,4 +92,13 @@ test('real creation form omits transport fields; warehouse completes its route w
  assert.match(w.ctxState.modal.body,/id="rtPlanTruck"/);assert.match(w.ctxState.modal.body,/id="rtPlanDeadline"/);assert.doesNotMatch(w.ctxState.modal.body,/id="rtPlanCapacity"|id="rtPlanWarehouse"/);
  w.set('rtPlanDeparture','2027-01-02T09:00');w.set('rtPlanDays','2');w.set('rtPlanDeadline','2027-01-05T18:00');w.set('rtPlanTruck','NPR');w.set('rtPlanTruckCount','2');await w.elements.get('rtSave').onclick();
  assert.deepEqual(w.ctxState.sends[0].body,{salida:'2027-01-02T09:00:00-04:00',diasRuta:'2',plazo:'2027-01-05T18:00:00-04:00',tipoCamion:'NPR',cantidadCamiones:'2'});
+});
+
+test('template name never receives a second numeric suffix; custom name and unique route ID stay intact',async()=>{
+ for(const [name,expected] of [['','Prueba 1'],['Ruta Caracas 750','Ruta Caracas 750'],['Ruta Caracas 7','Ruta Caracas 7']]){
+  const f=apiFixture({template:{id:5,nombre:'Prueba 1'}});
+  const result=await f.request('admin',{plantillaId:5,nombre:name},'POST');
+  assert.equal(result.status,200);assert.equal(result.json.id,99);assert.equal(f.insert().params[0],expected);
+  assert.ok(!f.queries.some(q=>/COUNT\(\*\).*WHERE plantilla_id/.test(q.sql)));
+ }
 });
