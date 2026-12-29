@@ -7,7 +7,7 @@ const source=readFileSync(join(__dirname,'../public/app.js'),'utf8');
 const boot='(async function start(){try{if(session?.token){await loadRemote();}mount()}catch(e){session=null;safeRemove(SESSION);mount();console.error(e)}})();';
 assert.equal(source.split(boot).length,2);
 
-function fixture(role='admin') {
+function fixture(role='admin', namedAccess=false) {
   const state={writes:0,csv:[],rerenders:0};
   const page={innerHTML:''}, host={innerHTML:'',querySelectorAll:()=>[]}, eyebrow={textContent:''};
   const input={value:'',addEventListener(k,fn){this[k]=fn}};
@@ -21,7 +21,10 @@ function fixture(role='admin') {
       return [];
     }
   };
-  const ctx=vm.createContext({localStorage:{getItem(){return null}},document,window:{},console,setTimeout,clearTimeout,setInterval,clearInterval,fetch(){state.writes++;throw Error('Unexpected request')}});
+  // Simula los atributos con nombre del navegador: window[id] puede devolver
+  // el elemento montado cuando no hay una propiedad explícita.
+  const browserWindow=namedAccess?new Proxy({}, {get(target,key){if(Object.hasOwn(target,key))return target[key];if(key==='labelAdvisorFilter'&&page.innerHTML.includes('id="labelAdvisorFilter"'))return advisor;if(key==='labelGroupByAdvisor'&&page.innerHTML.includes('id="labelGroupByAdvisor"'))return group;}}):{};
+  const ctx=vm.createContext({localStorage:{getItem(){return null}},document,window:browserWindow,console,setTimeout,clearTimeout,setInterval,clearInterval,fetch(){state.writes++;throw Error('Unexpected request')}});
   vm.runInContext(source.replace(boot,''),ctx);
   vm.runInContext(`
     db={users:[{id:'u1',name:'Admin',role:'admin',active:true},{id:'u2',name:'Asesor A',role:'asesora',active:true},{id:'u3',name:'Asesor B',role:'asesora',active:false},{id:'u4',name:'Asesor sin etiquetas',role:'asesora',active:true}],clients:[{id:'cl1',name:'Cliente A',advisorId:'u2'},{id:'cl2',name:'Cliente B',advisorId:'u3'}],labels:[
@@ -79,10 +82,10 @@ test('admin: exact counts, advisor and status controls, nested labels and export
   f.button('export','labels').onclick();
   assert.deepEqual(Array.from(f.state.csv.slice(1),r=>r[0]),['SM-S']);
   f.group.change({target:{checked:false}});
-  assert.equal(f.run('window.labelGroupByAdvisor'),false);
+  assert.equal(f.run('smGroupByAdvisor'),false);
   assert.match(f.page.innerHTML,/value="SM-S"/);
   f.advisor.change({target:{value:''}});
-  assert.equal(f.run('window.labelAdvisorFilter'),'');
+  assert.equal(f.run('smAdvisorFilter'),'');
   assert.equal(f.state.writes,0);
 });
 test('advisor: private scope remains, admin controls absent, sorting and search work',()=>{
@@ -107,4 +110,28 @@ test('many advisers, long and escaped names remain reachable and unique',()=>{
   f.button('labelAdvisor','u29').onclick();
   assert.match(f.host.innerHTML,/No hay shipping marks/);
   assert.equal(f.state.writes,0);
+});
+
+test('browser named form controls never replace filter state on unrelated status or sort click',()=>{
+ const f=fixture('admin',true);
+ assert.match(f.page.innerHTML,/4 shipping marks · 12,0 m³/);
+ f.button('lf','prep').onclick();
+ assert.match(f.page.innerHTML,/4 shipping marks · 12,0 m³/);
+ assert.match(f.page.innerHTML,/data-lf="prep" type="button" aria-pressed="true">Preparando <span>2/);
+ assert.match(f.host.innerHTML,/SM-N/);assert.match(f.host.innerHTML,/SM-B/);
+ assert.doesNotMatch(f.page.innerHTML,/id="labelGroupByAdvisor" checked/);
+ f.button('sortOrder','asc').click();assert.match(f.host.innerHTML,/SM-N/);
+ f.group.change({target:{checked:true}});assert.match(f.page.innerHTML,/4 shipping marks/);
+ f.button('labelAdvisor','u4').onclick();assert.match(f.page.innerHTML,/0 shipping marks/);
+ f.advisor.change({target:{value:''}});assert.match(f.page.innerHTML,/4 shipping marks/);
+ f.button('lf','all').onclick();assert.match(f.host.innerHTML,/SM-P/);
+ assert.equal(f.state.writes,0);
+});
+
+test('removed advisor cannot silently filter all marks when select falls back to all advisors',()=>{
+ const f=fixture('admin',true);
+ f.button('labelAdvisor','u4').onclick();assert.match(f.page.innerHTML,/0 shipping marks/);
+ f.run("db.users=db.users.filter(u=>u.id!=='u4')");f.render();
+ assert.match(f.page.innerHTML,/4 shipping marks · 12,0 m³/);
+ assert.equal(f.run('smAdvisorFilter'),'');
 });
