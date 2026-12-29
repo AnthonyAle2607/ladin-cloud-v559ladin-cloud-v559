@@ -10,12 +10,44 @@
  let config = { almacenes:[],plantillas:[],usuarios:[] }, routes = [], candidates = [], detail = null;
  let routeId = null, containerId = '', state = '', city = '', selected = new Set(), epoch = 0;
  const num = n => Number(n || 0).toLocaleString('es-VE',{maximumFractionDigits:4});
- const date = v => v ? new Date(v).toLocaleString('es-VE',{timeZone:'America/Caracas',dateStyle:'short',timeStyle:'short'}) : 'Sin fecha';
+ const dateFormat=new Intl.DateTimeFormat('es-VE',{timeZone:'America/Caracas',dateStyle:'short',timeStyle:'short'});
+ const date = v => v && Number.isFinite(Date.parse(v)) ? dateFormat.format(new Date(v)) : 'Sin fecha';
  const localInput = v => v ? new Date(new Date(v).getTime()-4*3600000).toISOString().slice(0,16) : '';
  const instant = v => { if (!v) throw new Error('Completa la fecha y hora'); return v+':00-04:00'; };
  const options = (rows, value, label, current='') => rows.map(r=>`<option value="${esc(r[value])}" ${String(r[value])===String(current)?'selected':''}>${esc(r[label])}</option>`).join('');
  const pill = s => `<span class="rt-pill ${s==='entregada'?'good':['no_llego','extraviada','novedad'].includes(s)?'bad':''}">${esc(names[s]||s)}</span>`;
- const routeName = id => routes.find(r=>Number(r.id)===Number(id))?.nombre || 'Ruta';
+ let routeQuery='', routeSearchOwner=null;
+ function displayRouteName(r){
+  const name=String(r?.nombre||'Ruta de entrega'), template=String(r?.plantilla_nombre||'').trim();
+  // Corrige únicamente el sufijo numérico repetido que el contador antiguo añadía a una plantilla numerada.
+  // Los nombres originales y los identificadores permanecen intactos.
+  const suffix=template.match(/\s(\d+)$/)?.[1];
+  return suffix&&name===template+' '+suffix?template:name;
+ }
+ const routeName = id => displayRouteName(routes.find(r=>Number(r.id)===Number(id)));
+ const routeLabel = r => routes.find(x=>Number(x.id)===Number(r.id))||r;
+ const routeIcon = type => {
+  const paths={route:'<circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M6 9v4a5 5 0 0 0 5 5h4M12 6h6v6"/>',box:'<path d="m3 7 9-5 9 5v10l-9 5-9-5V7Zm0 0 9 5 9-5M12 12v10"/>',alert:'<path d="M12 3 2 21h20L12 3Zm0 6v5m0 3v1"/>',search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>'};
+  return `<svg class="rt-route-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[type]||''}</svg>`;
+ };
+ function routeRows(){
+  const q=stateKey(routeQuery);
+  if(/^#\d+$/.test(q))return routes.filter(r=>String(r.id)===q.slice(1));
+  return routes.filter(r=>!q||stateKey([displayRouteName(r),r.nombre,r.almacen,r.id,date(r.salida),r.completada?'Completada':'Abierta'].join(' ')).includes(q));
+ }
+ function routeList(rows=routeRows()){
+  return rows.map(r=>`<button type="button" class="rt-route" data-rt-route="${esc(r.id)}" aria-pressed="${Number(r.id)===Number(routeId)}"><div class="rt-route-top"><strong>${esc(displayRouteName(r))}</strong><span class="rt-pill ${r.completada?'good':''}">${r.completada?'Completada':'Abierta'}</span></div><small>${esc(r.almacen||'Sin almacén')} <span class="rt-route-id">· #${esc(r.id)}</span></small><div class="rt-route-meta"><small>${routeIcon('calendar')}${date(r.salida)}</small><small>${esc(r.entregados)}/${esc(r.envios)} entregados${Number(r.alertas)?' · '+esc(r.alertas)+' alertas':''}</small></div></button>`).join('')||`<div class="rt-empty">${routes.length?'No hay salidas con esta búsqueda.':'Sin rutas programadas.'}</div>`;
+ }
+ function wireRouteList(){
+  document.querySelectorAll('[data-rt-route]').forEach(b=>b.onclick=async()=>{const id=Number(b.dataset.rtRoute);routeId=id;await load();if(Number(routeId)===id&&currentView==='routes')document.querySelectorAll('[data-rt-route]').forEach(node=>{if(Number(node.dataset.rtRoute)===id)node.focus?.({preventScroll:true});});});
+ }
+ function refreshRouteList(){
+  const rows=routeRows(),list=$('rtRouteList'),count=$('rtRouteCount');
+  if(!list)return;
+  list.innerHTML=routeList(rows);list.scrollTop=0;
+  if(count)count.textContent=rows.length+' '+(rows.length===1?'ruta':'rutas');
+  wireRouteList();
+ }
  const send = (url, body, method='POST') => api('/api/rutas'+url,{method,body:JSON.stringify(body)});
  const shell = window.shellHTML;
  window.shellHTML = function () {
@@ -40,6 +72,7 @@
   try {
    const [cfg,rs,cs]=await Promise.all([api('/api/rutas/config'),api('/api/rutas'),manager()?api('/api/rutas/candidatos'):Promise.resolve([])]);
    if (token!==epoch || currentView!=='routes' || userId!==me()?.id) return;
+   if(routeSearchOwner!==userId){routeQuery='';routeSearchOwner=userId;}
    config=cfg;routes=rs;candidates=cs;
    selected=new Set([...selected].filter(id=>cs.some(c=>Number(c.id)===id)));
    if (!rs.some(r=>Number(r.id)===Number(routeId))) routeId=rs[0]?.id||null;
@@ -282,24 +315,31 @@
   const alerts=detail.alertas.filter(a=>!a.resuelta_en);
   const planPendiente=!r.salida||!r.plazo, movimientos=['cargada','retirada','en_camino','entregada'];
   const puedeCompletar=active.every(i=>i.estado==='pendiente')||(planPendiente&&!active.some(i=>movimientos.includes(i.estado))&&!detail.historial.some(h=>movimientos.includes(h.accion)));
-  return `<div class="rt-head"><div><span class="rt-kicker">Salida #${r.id}</span><h2 style="margin:6px 0">${esc(r.nombre)}</h2><span class="rt-pill ${active.length&&active.length===delivered?'good':''}">${active.length&&active.length===delivered?'Completada':delivered+' / '+active.length+' entregados'}</span></div><div class="rt-actions">${manager()?'<button class="btn btn-secondary btn-sm" id="rtRouteDeadline">Reprogramar plazo</button>':''}${puedeCompletar?'<button class="btn btn-secondary btn-sm" id="rtPlan">Completar plan de transporte</button>':''}<button class="btn btn-secondary btn-sm" id="rtExport">Exportar manifiesto</button></div></div>
-   ${planPendiente?'<div class="rt-alert">Completa la salida y el plazo antes de cargar o iniciar entregas. Puedes confirmar recepción y registrar incidencias.</div>':''}
-   ${puedeCompletar&&(!r.tipo_camion||!r.cantidad_camiones)?'<div class="rt-alert"><b>Transporte por completar</b><p>El almacén responsable puede indicar tipo y cantidad de camiones desde Completar plan de transporte.</p></div>':''}
-   <p class="rt-note">Salida: ${date(r.salida)}<br>Tiempo de ruta: ${r.dias_ruta?esc(r.dias_ruta)+' días':'Sin definir'} · límite: ${date(r.plazo)}<br>Camiones: ${r.cantidad_camiones?esc(r.cantidad_camiones):'Sin definir'} ${esc(r.tipo_camion||'')} · bloques de ${num(r.bloque_cbm||5)} m³</p>${summary(active.map(i=>({...i,estado:i.area_destino})),r.bloque_cbm,'Estimación de los envíos asignados')}
+  const label=routeLabel(r),done=active.length>0&&active.length===delivered,needsTruck=puedeCompletar&&(!r.tipo_camion||!r.cantidad_camiones);
+  const fields=[['Almacén',label.almacen||config.almacenes.find(a=>Number(a.id)===Number(r.almacen_id))?.nombre||'Sin definir'],['Salida',date(r.salida)],['Tiempo de ruta',r.dias_ruta?num(r.dias_ruta)+' días':'Sin definir'],['Fecha límite',date(r.plazo)],['Camiones',r.cantidad_camiones?[num(r.cantidad_camiones),r.tipo_camion].filter(Boolean).join(' · '):'Sin definir'],['Capacidad de bloque',num(r.bloque_cbm||5)+' m³']];
+  return `<header class="rt-detail-head"><div><span class="rt-kicker">Salida #${esc(r.id)}</span><h2>${esc(displayRouteName(label))}</h2><div class="rt-detail-status"><span class="rt-pill ${done?'good':''}">${done?'Completada':'Abierta'}</span><span class="rt-pill">${delivered} / ${active.length} entregados</span></div></div></header>
+   <div class="rt-detail-toolbar">${planPendiente||needsTruck?`<span class="rt-plan-badge" role="status">${routeIcon('alert')} Plan de transporte pendiente</span>`:''}<div class="rt-actions">${puedeCompletar?'<button class="btn btn-primary btn-sm" id="rtPlan">Completar plan de transporte</button>':''}${manager()?'<button class="btn btn-secondary btn-sm" id="rtRouteDeadline">Reprogramar plazo</button>':''}<button class="btn btn-secondary btn-sm" id="rtExport">Exportar manifiesto</button></div></div>
+   ${planPendiente?'<p class="rt-note rt-plan-hint">Completa la salida y el plazo antes de cargar o iniciar entregas. Puedes confirmar recepción y registrar incidencias.</p>':''}
+   <dl class="rt-detail-grid">${fields.map(([name,value])=>`<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>
+   <section class="rt-detail-blocks"><h3>Bloques de entrega</h3>${active.length?summary(active.map(i=>({...i,estado:i.area_destino})),r.bloque_cbm,'Estimación de los envíos asignados'):`<div class="rt-empty rt-detail-empty">${routeIcon('box')}<span>No hay bloques con estos filtros.</span></div>`}</section>
    ${alerts.map(a=>`<div class="rt-alert"><b>${a.tipo==='no_llego'?'No llegó':'Entrega vencida'} · ${esc(a.numero)}</b><p>${date(a.creado_en)}</p>${manager()?`<button class="btn btn-secondary btn-sm" data-rt-alert="${a.id}">Resolver alerta</button>`:''}</div>`).join('')}
-   ${active.map(i=>`<article class="rt-item"><div class="rt-item-head"><b>${esc(i.numero)} · ${esc(i.cliente)}</b>${pill(i.estado)}</div><p>${esc(i.area_destino||'')} · ${esc(i.ciudad||'')}<br>Contenedor: ${esc(i.contenedor||'Sin contenedor')}<br>${esc(i.direccion||'')} ${i.telefono?'<br>Contacto: '+esc(i.telefono):''}</p><p class="rt-note">${i.cbm_confirmado==null?'Recepción en Venezuela pendiente':num(i.cbm_confirmado)+' m³ recibidos en Venezuela'} · plazo ${date(i.plazo)} ${i.plazo_propio?'(individual)':'(de la ruta)'}</p><div class="rt-actions">${i.activo?`${i.cbm_confirmado==null&&['pendiente','no_llego','extraviada','novedad'].includes(i.estado)?`<button class="btn btn-secondary btn-sm" data-rt-receive="${i.id}">Confirmar recepción</button>`:''}<button class="btn btn-primary btn-sm" data-rt-status="${i.id}">Actualizar entrega</button>${manager()?`<button class="btn btn-secondary btn-sm" data-rt-deadline="${i.id}">Plazo individual</button>${i.estado==='pendiente'?`<button class="btn btn-secondary btn-sm" data-rt-remove="${i.id}">Desasignar</button>`:''}`:''}`:''}</div></article>`).join('')||'<div class="rt-empty">Esta salida todavía no tiene shipping marks.</div>'}
+   ${active.map(i=>`<article class="rt-item"><div class="rt-item-head"><b>${esc(i.numero)} · ${esc(i.cliente)}</b>${pill(i.estado)}</div><p>${esc(i.area_destino||'')} · ${esc(i.ciudad||'')}<br>Contenedor: ${esc(i.contenedor||'Sin contenedor')}<br>${esc(i.direccion||'')} ${i.telefono?'<br>Contacto: '+esc(i.telefono):''}</p><p class="rt-note">${i.cbm_confirmado==null?'Recepción en Venezuela pendiente':num(i.cbm_confirmado)+' m³ recibidos en Venezuela'} · plazo ${date(i.plazo)} ${i.plazo_propio?'(individual)':'(de la ruta)'}</p><div class="rt-actions">${i.activo?`${i.cbm_confirmado==null&&['pendiente','no_llego','extraviada','novedad'].includes(i.estado)?`<button class="btn btn-secondary btn-sm" data-rt-receive="${i.id}">Confirmar recepción</button>`:''}<button class="btn btn-primary btn-sm" data-rt-status="${i.id}">Actualizar entrega</button>${manager()?`<button class="btn btn-secondary btn-sm" data-rt-deadline="${i.id}">Plazo individual</button>${i.estado==='pendiente'?`<button class="btn btn-secondary btn-sm" data-rt-remove="${i.id}">Desasignar</button>`:''}`:''}`:''}</div></article>`).join('')||''}
    <details style="margin-top:16px"><summary>Historial y alertas resueltas (${detail.historial.length})</summary><div class="rt-history">${detail.historial.map(h=>`<p><b>${esc(names[h.accion]||h.accion.replaceAll('_',' '))}</b> · ${esc(h.usuario||'Sistema')}<br>${esc(h.detalle)}<small class="rt-note"> · ${date(h.creado_en)}</small></p>`).join('')}${detail.alertas.filter(a=>a.resuelta_en).map(a=>`<p>Alerta de ${esc(a.numero)} resuelta: ${esc(a.resolucion)} · ${date(a.resuelta_en)}</p>`).join('')}</div></details>`;
  }
  function paint() {
   if(currentView!=='routes'||!$('page'))return;
+  const routeScroll=$('rtRouteList')?.scrollTop||0, visibleRoutes=routeRows();
   blockDetails=new Map();
   $('page').innerHTML=`<div id="rtRoot"><header class="rt-head"><div><span class="rt-kicker">Logística · Venezuela</span><h1>Rutas de entrega</h1><p>${warehouse()?'Consulta y ejecuta las salidas de tu almacén.':'Organiza los envíos por zona y acompaña cada entrega.'}</p></div><div class="rt-actions"><button class="btn btn-secondary" id="rtRefresh">Actualizar</button>${manager()?'<button class="btn btn-secondary" id="rtConfig">Plantillas y almacenes</button><button class="btn btn-primary" id="rtNew">+ Nueva salida</button>':''}</div></header>
-   <div class="rt-metrics"><div class="rt-metric"><strong>${routes.filter(r=>!r.completada).length}</strong><span>Rutas abiertas</span></div><div class="rt-metric"><strong>${routes.reduce((n,r)=>n+Number(r.envios)-Number(r.entregados),0)}</strong><span>Entregas pendientes</span></div><div class="rt-metric"><strong>${routes.reduce((n,r)=>n+Number(r.alertas),0)}</strong><span>Alertas por atender</span></div></div>
+   <div class="rt-metrics">${[['route',routes.filter(r=>!r.completada).length,'Rutas abiertas'],['box',routes.reduce((n,r)=>n+Number(r.envios)-Number(r.entregados),0),'Entregas pendientes'],['alert',routes.reduce((n,r)=>n+Number(r.alertas),0),'Alertas por atender']].map(([icon,value,title])=>`<div class="rt-metric">${routeIcon(icon)}<div><strong>${num(value)}</strong><span>${title}</span></div></div>`).join('')}</div>
    ${warehouse()&&!config.almacenId?'<div class="rt-alert">Tu usuario todavía no tiene un almacén asignado. El administrador puede vincularlo desde Plantillas y almacenes.</div>':''}
-   <div class="rt-layout"><aside class="rt-panel"><h2>Salidas programadas</h2><div class="rt-route-list">${routes.map(r=>`<button class="rt-route" data-rt-route="${r.id}" aria-pressed="${Number(r.id)===Number(routeId)}"><strong>${esc(r.nombre)}</strong><small>${esc(r.almacen)} · ${date(r.salida)}</small><small>${r.entregados}/${r.envios} entregados ${Number(r.alertas)?' · '+r.alertas+' alertas':''}</small><span class="rt-pill ${r.completada?'good':''}">${r.completada?'Completada':'Abierta'}</span></button>`).join('')||'<div class="rt-empty">Sin rutas programadas.</div>'}</div></aside><section class="rt-panel">${routeDetail()}</section></div>${manager()?planner():''}</div>`;
+   <div class="rt-layout"><aside class="rt-panel rt-salidas"><h2>Salidas programadas</h2><div class="rt-route-search"><label>${routeIcon('search')}<input type="search" id="rtRouteSearch" aria-label="Buscar salida" placeholder="Buscar salida…" autocomplete="off" value="${esc(routeQuery)}"></label><span id="rtRouteCount" class="rt-pill" aria-live="polite">${visibleRoutes.length} ${visibleRoutes.length===1?'ruta':'rutas'}</span></div><div class="rt-route-list" id="rtRouteList">${routeList(visibleRoutes)}</div></aside><section class="rt-panel rt-salida-detail">${routeDetail()}</section></div>${manager()?planner():''}</div>`;
+
   $('rtRefresh').onclick=load;
   $('rtConfig')?.addEventListener('click',configuration);$('rtNew')?.addEventListener('click',newRoute);
-  document.querySelectorAll('[data-rt-route]').forEach(b=>b.onclick=()=>{routeId=Number(b.dataset.rtRoute);load();});
+  wireRouteList();
+  if($('rtRouteList'))$('rtRouteList').scrollTop=routeScroll;
+  $('rtRouteSearch')?.addEventListener('input',e=>{routeQuery=e.target.value;refreshRouteList();});
   $('rtFilter')?.addEventListener('click',()=>applyFilters(state,true));
   document.querySelectorAll('[data-rt-state]').forEach(b=>b.onclick=()=>applyFilters(b.dataset.rtState));
   const map=$('rtMapPanel');if(map)map.addEventListener('toggle',()=>{if($('rtMapPanel')===map)mapOpen=map.open;});
@@ -339,7 +379,7 @@
   document.querySelectorAll('[data-rt-user]').forEach(b=>b.onclick=()=>modal('Asignar almacén',`<div class="field"><label for="rtUserWarehouse">Almacén</label><select id="rtUserWarehouse"><option value="">Selecciona</option>${options(config.almacenes,'id','nombre',config.usuarios.find(u=>u.id===Number(b.dataset.rtUser))?.almacen_id)}</select></div>`,()=>send('/usuarios/'+b.dataset.rtUser+'/almacen',{almacenId:$('rtUserWarehouse').value},'PUT')));
  }
  function newRoute() {
-  modal('Nueva ruta de entrega',`<div class="form-grid"><div class="field"><label for="rtTemplateId">Plantilla / zona (opcional)</label><select id="rtTemplateId"><option value="">Sin plantilla</option>${options(config.plantillas,'id','nombre')}</select></div><div class="field"><label for="rtWarehouseId">Almacén responsable (opcional)</label><select id="rtWarehouseId"><option value="">Automático si existe uno solo</option>${options(config.almacenes,'id','nombre',config.almacenes.length===1?config.almacenes[0].id:'')}</select></div>${field('rtName','Nombre (opcional)','','text','placeholder="Ej. Ruta Andes" maxlength="150"')}${field('rtCapacity','Capacidad de bloque para planificar (m³)','5','number','min="0.0001" step="0.0001"')}</div><div class="rt-alert"><b>Planificación y transporte en dos pasos</b><p>El almacén responsable completará salida, días, plazo, tipo y cantidad de camiones antes de organizar la entrega. Si todavía no hay almacén asignado, la ruta no aparecerá en su panel hasta vincularlo.</p></div><p class="rt-note">Puedes crear el borrador y seleccionar los envíos sin definir todavía el transporte. Los bloques no mezclan contenedores o destinos y permiten restos.</p>`,async()=>{const r=await send('',{plantillaId:$('rtTemplateId').value,almacenId:$('rtWarehouseId').value,nombre:$('rtName').value,bloqueCbm:$('rtCapacity').value});routeId=r.id;},'Crear ruta');
+  modal('Nueva ruta de entrega',`<div class="form-grid"><div class="field"><label for="rtTemplateId">Plantilla / zona (opcional)</label><select id="rtTemplateId"><option value="">Sin plantilla</option>${options(config.plantillas,'id','nombre')}</select></div><div class="field"><label for="rtWarehouseId">Almacén responsable (opcional)</label><select id="rtWarehouseId"><option value="">Automático si existe uno solo</option>${options(config.almacenes,'id','nombre',config.almacenes.length===1?config.almacenes[0].id:'')}</select></div>${field('rtName','Nombre (opcional)','','text','placeholder="Ej. Ruta Andes" maxlength="150"')}${field('rtCapacity','Capacidad de bloque para planificar (m³)','5','number','min="0.0001" step="0.0001"')}</div><div class="rt-alert"><b>Planificación y transporte en dos pasos</b><p>El almacén responsable completará salida, días, plazo, tipo y cantidad de camiones antes de organizar la entrega. Si todavía no hay almacén asignado, la ruta no aparecerá en su panel hasta vincularlo.</p></div><p class="rt-note">Puedes crear el borrador y seleccionar los envíos sin definir todavía el transporte. Los bloques no mezclan contenedores o destinos y permiten restos.</p>`,async()=>{const r=await send('',{plantillaId:$('rtTemplateId').value,almacenId:$('rtWarehouseId').value,nombre:$('rtName').value,bloqueCbm:$('rtCapacity').value});routeId=r.id;routeQuery='';},'Crear ruta');
  }
  function explicitPlanDeadline(r){
   if(!r.plazo)return '';
@@ -359,5 +399,5 @@
  }
  function remove(i) {reasonModal('Desasignar · '+i.numero,motivo=>send('/items/'+i.id,{motivo},'DELETE'));}
  // Solo actualiza fuera de formularios: la tarea del servidor genera alertas aunque el panel esté cerrado.
- setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block],#rtMapPanel summary,#rtMapPanel [role=button],#rtMapPanel button,#rtPicker button'))load();},60000);
+ setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-route],#rtRoot [data-rt-block],#rtMapPanel summary,#rtMapPanel [role=button],#rtMapPanel button,#rtPicker button'))load();},60000);
 })();
