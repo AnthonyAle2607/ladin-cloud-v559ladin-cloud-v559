@@ -3,6 +3,9 @@ const API_BASE='';
 let db={users:[],clients:[],labels:[],containers:[],history:[],complaints:[],teamNotes:[]};
 let session=JSON.parse(localStorage.getItem(SESSION)||'null');
 let currentView='dashboard'; let searchTerm=''; let clientPageSearchValue=''; let labelPageSearchValue=''; let clientSortOrder='desc'; let labelSortOrder='desc'; let portfolioAdvisorFilter=''; let portfolioClientFilter=''; let portfolioLabelFilter=''; let portfolioRemote=null; let portfolioLoading=false;
+// Estado de filtros separado de window: los IDs HTML pueden convertirse en propiedades
+// nombradas de window y sustituir un valor no inicializado por el elemento del formulario.
+let smAdvisorFilter='', smGroupByAdvisor=false;
 const VENEZUELA_STATES=['Amazonas','Anzoátegui','Apure','Aragua','Barinas','Bolívar','Carabobo','Cojedes','Delta Amacuro','Distrito Capital','Falcón','Guárico','La Guaira','Lara','Mérida','Miranda','Monagas','Nueva Esparta','Portuguesa','Sucre','Táchira','Trujillo','Yaracuy','Zulia'];
 
 async function api(path, options={}){
@@ -102,7 +105,7 @@ function renderLabelsByClient(ls){
   const status=window.labelStatusFilter||'all';
   const assigned=filterLabelsByAdvisor(ls);
   const shown=sortByRecency(status==='all'?assigned:assigned.filter(l=>cxLabelGroup(l)===status),labelSortOrder);
-  if(me()?.role==='admin'&&window.labelGroupByAdvisor){
+  if(me()?.role==='admin'&&smGroupByAdvisor){
     const groups=labelAdvisorGroups(shown).filter(g=>g.labels.length);
     return groups.map(g=>`<section class="card section"><h3>${esc(g.name)} <span class="badge process">${g.labels.length} etiquetas</span></h3>${renderLabelCards(g.labels)}</section>`).join('')||'<div class="cx-empty">No hay shipping marks con ese filtro.</div>';
   }
@@ -118,7 +121,7 @@ function labelAdvisorKey(label){
   return id?'u'+String(id).replace(/^[^0-9]*/,''):'unassigned';
 }
 function filterLabelsByAdvisor(labels){
-  const selected=me()?.role==='admin'?window.labelAdvisorFilter:'';
+  const selected=me()?.role==='admin'?smAdvisorFilter:'';
   return selected?labels.filter(l=>labelAdvisorKey(l)===selected):labels;
 }
 function labelAdvisorGroups(labels){
@@ -135,20 +138,23 @@ function labelAdvisorGroups(labels){
 }
 function labelAdvisorTools(groups){
   if(me()?.role!=='admin')return '';
-  return `<div class="cx-sm-advisor"><label for="labelAdvisorFilter">Asesor</label><select id="labelAdvisorFilter" class="cx-select"><option value="">Todos los asesores</option>${groups.map(g=>`<option value="${esc(g.key)}" ${window.labelAdvisorFilter===g.key?'selected':''}>${esc(g.name)} (${g.labels.length})</option>`).join('')}</select></div><label class="cx-sm-group" for="labelGroupByAdvisor"><input type="checkbox" id="labelGroupByAdvisor" ${window.labelGroupByAdvisor?'checked':''}> Agrupar por asesor</label>`;
+  return `<div class="cx-sm-advisor"><label for="labelAdvisorFilter">Asesor</label><select id="labelAdvisorFilter" class="cx-select"><option value="">Todos los asesores</option>${groups.map(g=>`<option value="${esc(g.key)}" ${smAdvisorFilter===g.key?'selected':''}>${esc(g.name)} (${g.labels.length})</option>`).join('')}</select></div><label class="cx-sm-group" for="labelGroupByAdvisor"><input type="checkbox" id="labelGroupByAdvisor" ${smGroupByAdvisor?'checked':''}> Agrupar por asesor</label>`;
 }
 function labelAdvisorSummary(groups){
   if(me()?.role!=='admin')return '';
-  return `<section class="cx-sm-summary" aria-label="Etiquetas por asesor"><div class="cx-sm-summary-caption"><h2>Etiquetas por asesor</h2><p title="Incluye etiquetas principales y secundarias. En registros antiguos sin asesor se usa el del cliente.">Totales sin filtros · principales y secundarias</p></div><div class="cx-sm-advisors" aria-label="Totales por asesor">${groups.map(g=>`<button type="button" class="cx-sm-advisor-chip" data-label-advisor="${esc(g.key)}" aria-pressed="${window.labelAdvisorFilter===g.key}" title="${esc(g.name)} · ${g.labels.length} etiquetas"><span class="cx-sm-advisor-name">${esc(g.name)}</span><span class="cx-sm-count">${g.labels.length}</span></button>`).join('')||'<span class="muted">No hay asesores registrados.</span>'}</div></section>`;
+  return `<section class="cx-sm-summary" aria-label="Etiquetas por asesor"><div class="cx-sm-summary-caption"><h2>Etiquetas por asesor</h2><p title="Incluye etiquetas principales y secundarias. En registros antiguos sin asesor se usa el del cliente.">Totales sin filtros · principales y secundarias</p></div><div class="cx-sm-advisors" aria-label="Totales por asesor">${groups.map(g=>`<button type="button" class="cx-sm-advisor-chip" data-label-advisor="${esc(g.key)}" aria-pressed="${smAdvisorFilter===g.key}" title="${esc(g.name)} · ${g.labels.length} etiquetas"><span class="cx-sm-advisor-name">${esc(g.name)}</span><span class="cx-sm-count">${g.labels.length}</span></button>`).join('')||'<span class="muted">No hay asesores registrados.</span>'}</div></section>`;
 }
 function labelsView(){
-  let ls=filterLabelsByAdvisor(scopedLabels());
+  const scoped=scopedLabels(), groups=me()?.role==='admin'?labelAdvisorGroups(scoped):[];
+  // Un asesor borrado o que dejó de estar disponible no debe dejar un filtro
+  // invisible mientras el select muestra «Todos los asesores».
+  if(smAdvisorFilter&&!groups.some(g=>g.key===smAdvisorFilter))smAdvisorFilter='';
+  let ls=filterLabelsByAdvisor(scoped);
   const q=safeSearchValue('labelPageSearch').trim().toLowerCase();
   if(q)ls=ls.filter(l=>`${l.number||''} ${clientName(l.clientId)||''} ${containerName(l.containerId)||''} ${l.familyCode||''} ${l.destinationState||''}`.toLowerCase().includes(q));
   const status=window.labelStatusFilter||'all';
   const chip=(k,t)=>`<button class="cx-filter ${status===k?'is-on':''}" data-lf="${k}" type="button" aria-pressed="${status===k}">${t} <span>${k==='all'?ls.length:ls.filter(l=>cxLabelGroup(l)===k).length}</span></button>`;
   const totalCbm=ls.reduce((s,l)=>s+(Number(l.cbmChina)||0),0).toFixed(1).replace('.',',');
-  const groups=me()?.role==='admin'?labelAdvisorGroups(scopedLabels()):[];
   return `<div class="cx-sm-page">
   ${cxHead(`${ls.length} shipping marks · ${totalCbm} m³`,'Shipping marks','<button class="cx-btn" data-export="labels">Exportar CSV</button><button class="cx-btn is-solid" id="newLabel">Nueva shipping mark</button>')}
   <section class="cx-sm-toolbar" aria-label="Filtros de shipping marks"><div class="cx-filters cx-sm-status" role="group" aria-label="Estado">${chip('all','Todas')}${chip('prep','Preparando')}${chip('transit','En tránsito')}${chip('ve','En Venezuela')}${chip('facturado','Facturado')}</div>
@@ -362,16 +368,16 @@ async function loadPortfolioData(advisorId){
   }catch(err){ portfolioRemote={error:err.message||'No se pudo cargar la cartera'}; }
   finally{ portfolioLoading=false; renderView(); }
 }
-function updateClientRows(term=''){const tbody=document.getElementById('clientsTableBody');if(!tbody)return;let cs=sortByRecency(scopedClients(),clientSortOrder);const q=String(term||'').trim().toLowerCase();if(q)cs=cs.filter(c=>`${c.code||''} ${c.name||''} ${c.phone||''} ${c.email||''} ${c.company||''}`.toLowerCase().includes(q));if(me()?.role==='admin'&&window.clientPageAdvisorFilter)cs=cs.filter(c=>sameRefId(c.advisorId,window.clientPageAdvisorFilter));if(window.clientStatusFilter&&window.clientStatusFilter!=='all')cs=cs.filter(c=>c.status===window.clientStatusFilter);tbody.innerHTML=legacyClientRowsHTML(cs);const countEl=document.getElementById('clientCountLabel');if(countEl)countEl.textContent=clientCountText(cs.length);tbody.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>handleAction(b.dataset.action,b.dataset.id))}
+function updateClientRows(term=safeSearchValue('clientPageSearch')){const tbody=document.getElementById('clientsTableBody');if(!tbody)return;const data=clientPageData(term);tbody.innerHTML=legacyClientRowsHTML(data.rows);const countEl=document.getElementById('clientCountLabel');if(countEl)countEl.textContent=clientCountText(data.total);document.querySelectorAll('#page [data-cf]').forEach(b=>{const count=b.querySelector('span');if(count)count.textContent=clientStatusCount(data.base,b.dataset.cf)});const pager=document.getElementById('clientPagination');if(pager){pager.innerHTML=clientPagerHTML(data);bindClientPager()}const table=document.getElementById('clientPageTable');if(table)table.scrollTop=0;tbody.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>handleAction(b.dataset.action,b.dataset.id))}
 function updateLabelRows(term=''){const host=document.getElementById('labelSearchResults');if(!host)return;let ls=filterLabelsByAdvisor(scopedLabels());const q=String(term||'').trim().toLowerCase();if(q)ls=ls.filter(l=>`${l.number||''} ${clientName(l.clientId)||''} ${containerName(l.containerId)||''} ${l.familyCode||''} ${l.destinationState||''}`.toLowerCase().includes(q));host.innerHTML=renderLabelsByClient(ls);document.querySelectorAll('[data-lf]').forEach(b=>{const count=b.querySelector('span');if(count)count.textContent=b.dataset.lf==='all'?ls.length:ls.filter(l=>cxLabelGroup(l)===b.dataset.lf).length;});const eyebrow=document.getElementById('cxEyebrow');if(eyebrow)eyebrow.textContent=ls.length+' shipping marks · '+ls.reduce((sum,l)=>sum+(Number(l.cbmChina)||0),0).toFixed(1).replace('.',',')+' m³';host.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>handleAction(b.dataset.action,b.dataset.id))}
-function bindClientPageTools(){const i=document.getElementById('clientPageSearch');const btn=document.getElementById('clientPageSearchBtn');const run=()=>{clientPageSearchValue=String(i?.value||'');updateClientRows(clientPageSearchValue)};if(i){i.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();run()}})}if(btn)btn.addEventListener('click',run);const s=document.getElementById('clientAdvisorFilter');if(s)s.addEventListener('change',()=>{window.clientPageAdvisorFilter=s.value;updateClientRows(clientPageSearchValue)})}
+function bindClientPageTools(){const i=document.getElementById('clientPageSearch');const btn=document.getElementById('clientPageSearchBtn');const run=()=>{clientPageSearchValue=String(i?.value||'');clientListPage=1;updateClientRows(clientPageSearchValue)};if(i){i.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();run()}})}if(btn)btn.addEventListener('click',run);const s=document.getElementById('clientAdvisorFilter');if(s)s.addEventListener('change',()=>{window.clientPageAdvisorFilter=s.value;clientListPage=1;updateClientRows(clientPageSearchValue)});bindClientPager()}
 function bindLabelsPageTools(){
   const i=document.getElementById('labelPageSearch');
   if(i)i.addEventListener('input',()=>{labelPageSearchValue=String(i.value||'');updateLabelRows(labelPageSearchValue)});
   if(me()?.role!=='admin')return;
-  document.getElementById('labelAdvisorFilter')?.addEventListener('change',e=>{window.labelAdvisorFilter=e.target.value;renderView()});
-  document.getElementById('labelGroupByAdvisor')?.addEventListener('change',e=>{window.labelGroupByAdvisor=e.target.checked;renderView()});
-  document.querySelectorAll('[data-label-advisor]').forEach(b=>b.onclick=()=>{window.labelAdvisorFilter=b.dataset.labelAdvisor;window.labelGroupByAdvisor=true;renderView()});
+  document.getElementById('labelAdvisorFilter')?.addEventListener('change',e=>{smAdvisorFilter=e.target.value;renderView()});
+  document.getElementById('labelGroupByAdvisor')?.addEventListener('change',e=>{smGroupByAdvisor=e.target.checked;renderView()});
+  document.querySelectorAll('[data-label-advisor]').forEach(b=>b.onclick=()=>{smAdvisorFilter=b.dataset.labelAdvisor;smGroupByAdvisor=true;renderView()});
 }
 
 function bindSortControls(){document.querySelectorAll('[data-sort-type]').forEach(b=>b.addEventListener('click',()=>{const type=b.dataset.sortType;const order=b.dataset.sortOrder||'desc';if(type==='client')clientSortOrder=order;else labelSortOrder=order;renderView()}));}
@@ -395,7 +401,7 @@ async function downloadCsvBackup(){
 function bindView(){
   document.querySelectorAll('#page [data-view]').forEach(b=>b.onclick=()=>{currentView=b.dataset.view;renderView()});
   setupSalesQuotes();bindClientPageTools();document.getElementById('newClient')?.addEventListener('click',()=>clientModal());document.getElementById('newLabel')?.addEventListener('click',()=>labelModal());document.getElementById('newContainer')?.addEventListener('click',()=>containerModal());document.getElementById('newUser')?.addEventListener('click',()=>userModal());document.getElementById('downloadCsvBackup')?.addEventListener('click',downloadCsvBackup);document.getElementById('openReassign')?.addEventListener('click',()=>reassignModal());document.getElementById('newComplaint')?.addEventListener('click',()=>complaintModal());document.getElementById('openHistory')?.addEventListener('click',()=>historyModal());document.getElementById('exportClientsCsv')?.addEventListener('click',exportClientsCsv);document.getElementById('exportLabelsCsv')?.addEventListener('click',exportLabelsCsv);document.getElementById('exportContainersCsv')?.addEventListener('click',exportContainersCsv);document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>handleAction(b.dataset.action,b.dataset.id));document.querySelectorAll('[data-complaint-pdf]').forEach(b=>b.onclick=()=>downloadComplaintPdf(b.dataset.complaintPdf));document.querySelectorAll('[data-old-client-open]').forEach(b=>b.onclick=()=>{const c=db.clients.find(x=>String(x.id)===String(b.dataset.oldClientOpen));if(!c)return;clientPageSearchValue=String(c.code||c.name||'');currentView='clients';renderView()});document.querySelectorAll('[data-old-client-reminder]').forEach(b=>b.onclick=()=>{const c=db.clients.find(x=>String(x.id)===String(b.dataset.oldClientReminder));if(c){const info=clientReusableInfo(c,db.labels||[],db.containers||[],Date.now());const note=info.reason==='Estado de cliente'?`Cliente ${info.detail.toLowerCase()} detectado como reutilizable. Escribir para reactivar la relación comercial.`:`Cliente con shipping mark cerrada (${info.labelNumber||'sin número'}) cuyo ETA fue ${info.lastDate?fmtDate(new Date(info.lastDate)):'hace 30 días o más'}. Escribir para reactivar la relación comercial.`;reminderModal({title:`Reactivar cliente: ${c.name}`,advisorId:c.advisorId,clientId:c.id,dueAt:new Date(Date.now()+86400000).toISOString(),notes:note,completed:false});}});document.getElementById('openPortfolio')?.addEventListener('click',()=>{currentView='portfolio';renderView()});const portfolioAdvisor=document.getElementById('portfolioAdvisorFilter'); if(portfolioAdvisor){ const onAdvisorChange=async e=>{portfolioAdvisorFilter=String(e.target.value||'');portfolioClientFilter='';const meta=document.getElementById('portfolioAdvisorMeta');if(meta)meta.textContent=portfolioAdvisorFilter?'Cargando clientes…':'Elige una asesora para cargar su cartera.';try{if(portfolioAdvisorFilter)await loadRemote();}catch(err){toast(err.message||'No se pudo actualizar la cartera');}renderView();}; portfolioAdvisor.addEventListener('change',onAdvisorChange); } const portfolioClient=document.getElementById('portfolioClientFilter'); if(portfolioClient){ const onClientChange=e=>{portfolioClientFilter=String(e.target.value||'');renderView();}; portfolioClient.addEventListener('change',onClientChange); }}
-async function login(){const email=document.getElementById('loginEmail').value.trim().toLowerCase(),pass=document.getElementById('loginPass').value,err=document.getElementById('loginErr');err.textContent='';try{const data=await api('/api/auth/login',{method:'POST',body:JSON.stringify({email,password:pass})});session={userId:data.user.id,token:data.token};localStorage.setItem(SESSION,JSON.stringify(session));db=data.bootstrap;currentView='dashboard';mount()}catch(e){err.textContent=e.message||'No se pudo iniciar sesión.'}}
+async function login(){const email=document.getElementById('loginEmail').value.trim().toLowerCase(),pass=document.getElementById('loginPass').value,err=document.getElementById('loginErr');err.textContent='';try{const data=await api('/api/auth/login',{method:'POST',body:JSON.stringify({email,password:pass})});session={userId:data.user.id,token:data.token};localStorage.setItem(SESSION,JSON.stringify(session));db=data.bootstrap;smAdvisorFilter='';smGroupByAdvisor=false;labelPageSearchValue='';window.labelStatusFilter='all';currentView='dashboard';mount()}catch(e){err.textContent=e.message||'No se pudo iniciar sesión.'}}
 function openModal(title,body,footer=''){const m=document.getElementById('modal');m.innerHTML=`<div class="modal-card"><div class="modal-head"><h2>${title}</h2><button class="icon-btn" id="closeModal">×</button></div><div class="modal-body">${body}</div><div class="modal-foot">${footer}</div></div>`;m.classList.add('show');document.getElementById('closeModal').onclick=closeModal}
 function closeModal(){const m=document.getElementById('modal');m.classList.remove('show');m.innerHTML=''}
 function field(id,label,val='',type='text',extra=''){return `<div class="field"><label>${label}</label><input id="${id}" type="${type}" value="${esc(val)}" ${extra}></div>`}
@@ -713,19 +719,55 @@ function clientCountText(n){return `${n} de ${scopedClients().length} clientes`}
 function bindCaribeFilters(){document.querySelectorAll('#page [data-cf]').forEach(b=>b.onclick=()=>{window.clientStatusFilter=b.dataset.cf;renderView()});document.querySelectorAll('#page [data-lf]').forEach(b=>b.onclick=()=>{window.labelStatusFilter=b.dataset.lf;renderView()})}
 function bindExportButtons(){const map={clients:exportClientsCsv,labels:exportLabelsCsv,containers:exportContainersCsv};document.querySelectorAll('#page [data-export]').forEach(b=>{const fn=map[b.dataset.export];if(fn)b.onclick=fn})}
 function labelProgress(l,fs){const done=fs?Number(fs.registered):Number(l.boxesChina);const total=fs?Number(fs.expected):Number(l.boxesPacking);return total>0&&Number.isFinite(done)?Math.min(100,Math.round(done/total*100)):0}
-function clientsView(){
-  const isAdmin=me()?.role==='admin';
+// Paginación de Clientes: conserva filtros, alcance de usuario y exportación completa.
+const CLIENT_LIST_PAGE_SIZE=10;
+let clientListPage=1,clientListCriteria=null;
+function clientStatusCount(base,status){return status==='all'?base.length:base.filter(c=>c.status===status).length}
+function clientPageData(term=safeSearchValue('clientPageSearch')){
+  const isAdmin=me()?.role==='admin',q=String(term||'').trim().toLowerCase(),advisor=isAdmin?String(window.clientPageAdvisorFilter||''):'',status=window.clientStatusFilter||'all';
+  const criteria=JSON.stringify([session?.userId,me()?.role,q,advisor,status,clientSortOrder]);
+  if(criteria!==clientListCriteria){clientListCriteria=criteria;clientListPage=1}
   let base=scopedClients();
-  const q=safeSearchValue('clientPageSearch').trim().toLowerCase();
   if(q)base=base.filter(c=>`${c.code||''} ${c.name||''} ${c.phone||''} ${c.email||''} ${c.company||''}`.toLowerCase().includes(q));
-  if(isAdmin&&window.clientPageAdvisorFilter)base=base.filter(c=>sameRefId(c.advisorId,window.clientPageAdvisorFilter));
-  const status=window.clientStatusFilter||'all';
+  if(advisor)base=base.filter(c=>sameRefId(c.advisorId,advisor));
   const cs=sortByRecency(status==='all'?base:base.filter(c=>c.status===status),clientSortOrder);
-  const chip=(k,t)=>`<button class="cx-filter ${status===k?'is-on':''}" data-cf="${k}" type="button">${t} <span>${k==='all'?base.length:base.filter(c=>c.status===k).length}</span></button>`;
+  const total=cs.length,pages=Math.max(1,Math.ceil(total/CLIENT_LIST_PAGE_SIZE));
+  clientListPage=Math.max(1,Math.min(pages,clientListPage));
+  const offset=(clientListPage-1)*CLIENT_LIST_PAGE_SIZE,rows=cs.slice(offset,offset+CLIENT_LIST_PAGE_SIZE);
+  return {isAdmin,base,status,total,pages,page:clientListPage,rows,first:total?offset+1:0,last:offset+rows.length};
+}
+function clientPagerHTML(data){
+  const {first,last,total,page,pages}=data,prev=page<=1,next=page>=pages;
+  const btn=(action,label,disabled)=>`<button type="button" class="cx-client-nav-btn" data-client-page="${action}" aria-label="${{first:'Primera página',prev:'Página anterior',next:'Página siguiente',last:'Última página'}[action]}" ${disabled?'disabled':''}>${label}</button>`;
+  return `<span class="cx-client-pagination-range" aria-live="polite">${total?`Mostrando ${first}–${last} de ${total} clientes`:'Sin resultados'}</span><div class="cx-client-pagination-controls">${btn('first','«',prev)}${btn('prev','Anterior',prev)}<label class="cx-client-page-number">Página <input id="clientPageJump" type="number" min="1" max="${pages}" value="${page}" inputmode="numeric" aria-label="Ir a página" ${total===0?'disabled':''}> de ${pages}</label>${btn('next','Siguiente',next)}${btn('last','»',next)}</div>`;
+}
+function bindClientPager(){
+  const pager=document.getElementById('clientPagination');if(!pager)return;
+  const navigate=(target,focus)=>{
+    const data=clientPageData(),page=Number(target);
+    if(!Number.isSafeInteger(page))return;
+    clientListPage=Math.min(data.pages,Math.max(1,page));
+    updateClientRows(clientPageSearchValue);
+    const fresh=document.getElementById('clientPagination'),button=fresh?.querySelector(`[data-client-page="${focus}"]`);
+    if(button&&!button.disabled)button.focus?.({preventScroll:true});else document.getElementById('clientPageJump')?.focus?.({preventScroll:true});
+  };
+  pager.querySelectorAll('[data-client-page]').forEach(b=>b.onclick=()=>{
+    const data=clientPageData();
+    const targets={first:1,prev:data.page-1,next:data.page+1,last:data.pages};
+    navigate(targets[b.dataset.clientPage],b.dataset.clientPage)
+  });
+  const jump=document.getElementById('clientPageJump');
+  const go=()=>{const value=String(jump?.value||'').trim();if(/^\d+$/.test(value)&&Number.isSafeInteger(Number(value)))navigate(Number(value),'jump');else if(jump)jump.value=String(clientListPage)};
+  if(jump){jump.addEventListener('change',go);jump.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();go()}})}
+}
+function clientsView(){
+  const data=clientPageData(),{isAdmin,base,status}=data;
+  const chip=(k,t)=>`<button class="cx-filter ${status===k?'is-on':''}" data-cf="${k}" type="button">${t} <span>${clientStatusCount(base,k)}</span></button>`;
   const advisorFilter=isAdmin?`<select id="clientAdvisorFilter" class="cx-select" aria-label="Asesora"><option value="">Todas las asesoras</option>${db.users.filter(u=>u.role==='asesora'&&u.active).map(u=>`<option value="${esc(u.id)}" ${String(window.clientPageAdvisorFilter||'')===String(u.id)?'selected':''}>${esc(u.name)}${u.advisorCode?' · '+esc(u.advisorCode):''}</option>`).join('')}</select>`:'';
-  return `${cxHead(`<span id="clientCountLabel">${clientCountText(cs.length)}</span>`,'Clientes','<button class="cx-btn" data-export="clients">Exportar CSV</button><button class="cx-btn is-solid" id="newClient">Nuevo cliente</button>')}
+  return `<section class="cx-client-page">${cxHead(`<span id="clientCountLabel">${clientCountText(data.total)}</span>`,'Clientes','<button class="cx-btn" data-export="clients">Exportar CSV</button><button class="cx-btn is-solid" id="newClient">Nuevo cliente</button>')}
   <div class="cx-bar"><div class="cx-filters">${chip('all','Todos')}${chip('pending','Por atender')}${chip('process','Atendiendo')}${chip('done','Atendido')}${chip('inactive','Inactivo')}</div><div class="cx-tools"><div class="cx-find"><input id="clientPageSearch" value="${esc(safeSearchValue('clientPageSearch'))}" placeholder="Buscar cliente" autocomplete="off" aria-label="Buscar cliente"><button type="button" id="clientPageSearchBtn">Buscar</button></div>${advisorFilter}${sortToggleHTML('client',clientSortOrder)}</div></div>
-  <div class="cx-table"><div class="cx-thead cx-cols-clients"><span>Código</span><span>Cliente</span><span>Asesora</span><span>Estado</span><span>Estado VE</span><span>Shipping marks</span><span>Desde</span><span></span></div><div id="clientsTableBody">${legacyClientRowsHTML(cs)}</div></div>`;
+  <nav class="cx-client-pagination" id="clientPagination" aria-label="Paginación de clientes">${clientPagerHTML(data)}</nav>
+  <div class="cx-table" id="clientPageTable" role="region" aria-label="Listado de clientes" tabindex="0"><div class="cx-thead cx-cols-clients"><span>Código</span><span>Cliente</span><span>Asesora</span><span>Estado</span><span>Estado VE</span><span>Shipping marks</span><span>Desde</span><span></span></div><div id="clientsTableBody">${legacyClientRowsHTML(data.rows)}</div></div></section>`;
 }
 
 const SALES_QUOTES=[
@@ -1152,9 +1194,9 @@ function bindLabelsPageTools(){
   const i=document.getElementById('labelPageSearch');
   if(i)i.addEventListener('input',()=>{labelPageSearchValue=String(i.value||'');updateLabelRows(labelPageSearchValue)});
   if(me()?.role!=='admin')return;
-  document.getElementById('labelAdvisorFilter')?.addEventListener('change',e=>{window.labelAdvisorFilter=e.target.value;renderView()});
-  document.getElementById('labelGroupByAdvisor')?.addEventListener('change',e=>{window.labelGroupByAdvisor=e.target.checked;renderView()});
-  document.querySelectorAll('[data-label-advisor]').forEach(b=>b.onclick=()=>{window.labelAdvisorFilter=b.dataset.labelAdvisor;window.labelGroupByAdvisor=true;renderView()});
+  document.getElementById('labelAdvisorFilter')?.addEventListener('change',e=>{smAdvisorFilter=e.target.value;renderView()});
+  document.getElementById('labelGroupByAdvisor')?.addEventListener('change',e=>{smGroupByAdvisor=e.target.checked;renderView()});
+  document.querySelectorAll('[data-label-advisor]').forEach(b=>b.onclick=()=>{smAdvisorFilter=b.dataset.labelAdvisor;smGroupByAdvisor=true;renderView()});
 }
 
 function bindView(){bindCaribeFilters();bindExportButtons();bindClientPageTools();bindLabelsPageTools();bindSortControls();document.querySelectorAll('#page [data-view]').forEach(b=>b.onclick=()=>{currentView=b.dataset.view;renderView()});document.getElementById('downloadCsvBackup')?.addEventListener('click',downloadCsvBackup);document.getElementById('newClient')?.addEventListener('click',()=>clientModal());document.getElementById('newLabel')?.addEventListener('click',()=>labelModal());document.getElementById('newContainer')?.addEventListener('click',()=>containerModal());document.getElementById('newUser')?.addEventListener('click',()=>userModal());document.getElementById('openReassign')?.addEventListener('click',()=>reassignModal());document.getElementById('newComplaint')?.addEventListener('click',()=>complaintModal());document.getElementById('openHistory')?.addEventListener('click',()=>historyModal());document.getElementById('exportClientsCsv')?.addEventListener('click',exportClientsCsv);document.getElementById('exportLabelsCsv')?.addEventListener('click',exportLabelsCsv);document.getElementById('exportContainersCsv')?.addEventListener('click',exportContainersCsv);document.getElementById('newReminderDash')?.addEventListener('click',()=>reminderModal());document.getElementById('newReminder')?.addEventListener('click',()=>reminderModal());document.getElementById('prevMonth')?.addEventListener('click',()=>{calendarCursor.setMonth(calendarCursor.getMonth()-1);renderView()});document.getElementById('nextMonth')?.addEventListener('click',()=>{calendarCursor.setMonth(calendarCursor.getMonth()+1);renderView()});document.getElementById('todayMonth')?.addEventListener('click',()=>{calendarCursor=new Date();renderView()});document.querySelectorAll('[data-reminder-edit]').forEach(b=>b.onclick=()=>{const r=(db.reminders||[]).find(x=>String(x.id)===String(b.dataset.reminderEdit));if(r)reminderModal(r)});document.querySelectorAll('[data-reminder-done]').forEach(b=>b.onclick=()=>completeReminder(b.dataset.reminderDone));document.querySelectorAll('[data-reminder-delete]').forEach(b=>b.onclick=()=>deleteReminder(b.dataset.reminderDelete));document.querySelectorAll('[data-cal-reminder]').forEach(b=>b.onclick=()=>{const id=b.dataset.calReminder;if(id){const r=(db.reminders||[]).find(x=>String(x.id)===String(id));if(r)reminderModal(r)}});document.querySelectorAll('[data-cal-event]').forEach(b=>b.onclick=()=>{const key=b.dataset.calEvent;const e=calendarEvents().find(x=>x.key===key);if(e)calendarDetailModal(e)});document.getElementById('newTeamNote')?.addEventListener('click',teamNoteModal);document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>handleAction(b.dataset.action,b.dataset.id));document.querySelectorAll('[data-complaint-pdf]').forEach(b=>b.onclick=()=>downloadComplaintPdf(b.dataset.complaintPdf));document.querySelectorAll('[data-complaint-file]').forEach(b=>b.onclick=()=>downloadComplaintFile(b.dataset.complaintFile,b.dataset.fileId,b.dataset.fileName));document.querySelectorAll('[data-old-client-open]').forEach(b=>b.onclick=()=>{const c=db.clients.find(x=>String(x.id)===String(b.dataset.oldClientOpen));if(!c)return;clientPageSearchValue=String(c.code||c.name||'');currentView='clients';renderView()});document.querySelectorAll('[data-old-client-reminder]').forEach(b=>b.onclick=()=>{const c=db.clients.find(x=>String(x.id)===String(b.dataset.oldClientReminder));if(c)reminderModal({title:`Reactivar cliente: ${c.name}`,advisorId:c.advisorId,clientId:c.id,dueAt:new Date(Date.now()+86400000).toISOString(),notes:'Cliente cerrado/inactivo con más de 30 días sin nueva orden. Escribir para reactivar la relación comercial.',completed:false});})
