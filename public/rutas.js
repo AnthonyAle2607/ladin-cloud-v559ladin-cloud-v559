@@ -48,7 +48,7 @@
    detail=d;paint();
   } catch(e) { if(token===epoch&&currentView==='routes'&&$('page')) $('page').innerHTML=`<div class="rt-error">${esc(e.message)}<p><button class="btn btn-secondary" id="rtRetry">Reintentar</button></p></div>`; $('rtRetry')?.addEventListener('click',load); }
  }
- const stateKey=v=>String(v||'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+ const stateKey=v=>String(v??'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
  const officialNames=new Map(VENEZUELA_STATES.map(n=>[stateKey(n),n]));
  function canonicalState(v){
   const key=stateKey(v);
@@ -58,7 +58,7 @@
  }
  function filteredBase(){return candidates.filter(c=>(!containerId||String(c.contenedor_id||'')===containerId)&&(!city||String(c.ciudad||'').toLocaleLowerCase('es').includes(city.toLocaleLowerCase('es'))));}
  function filtered(){return filteredBase().filter(c=>!state||canonicalState(c.estado)===state);}
- let mapOpen=true;
+ let mapOpen=true,arrivalOpen=false;
  // Los bloques se calculan con la misma capacidad, precisión, orden y claves de agrupación.
  let blockDetails = new Map();
  function groupRows(rows,limit=5) {
@@ -135,20 +135,146 @@
   containerId=$('rtContainer')?.value||'';
   city=$('rtCity')?.value.trim()||'';
   state=canonicalState(nextState);
-  selected.clear();
+  selected.clear();pickerPage=1;pickerClient='';pickerMarkPage=1;
   if(refresh)load();else{
    paint();
    const region=fromMap&&state?[...document.querySelectorAll('[data-rt-map-state]')].find(b=>b.dataset.rtMapState===state):null;
    (region||[...document.querySelectorAll('[data-rt-state]')].find(b=>b.dataset.rtState===state))?.focus?.();
   }
  }
+ // Sugerencias de una misma ruta: llegada estimada de contenedores distintos en
+ // el mismo estado, con un máximo de 10 días de extremo a extremo. No es una asignación.
+ const NEAR_ETA_DAYS=10,DAY_MS=86400000;
+ function etaDay(value){
+  const m=String(value??'').match(/^(\d{4})-(\d{2})-(\d{2})(?:T|$| )/);
+  if(!m)return null;
+  const ms=Date.UTC(Number(m[1]),Number(m[2])-1,Number(m[3]));
+  const iso=new Date(ms).toISOString().slice(0,10);
+  return iso===m[1]+'-'+m[2]+'-'+m[3]?{ms,iso}:null;
+ }
+ const shortEta=iso=>iso.split('-').reverse().join('/');
+ function arrivalSuggestions(rows){
+  const states=new Map();
+  for(const c of rows){
+   const destination=canonicalState(c.estado),eta=etaDay(c.eta);
+   if(!officialNames.has(stateKey(destination))||!c.contenedor_id||!eta)continue;
+   if(!states.has(destination))states.set(destination,new Map());
+   const containers=states.get(destination),key=String(c.contenedor_id);
+   if(!containers.has(key))containers.set(key,{name:c.contenedor||key,key,eta,count:0,conflict:false});
+   const entry=containers.get(key);entry.count++;
+   if(entry.eta.iso!==eta.iso)entry.conflict=true;
+  }
+  const suggestions=[];
+  for(const [state,containers] of states){
+   const sorted=[...containers.values()].filter(c=>!c.conflict).sort((a,b)=>a.eta.ms-b.eta.ms||a.key.localeCompare(b.key));
+   for(let i=0;i<sorted.length;){
+    let j=i+1;while(j<sorted.length&&sorted[j].eta.ms-sorted[i].eta.ms<=NEAR_ETA_DAYS*DAY_MS)j++;
+    if(j-i>1)suggestions.push({state,containers:sorted.slice(i,j)});
+    i=j;
+   }
+  }
+  return suggestions;
+ }
+ function arrivalPanel(rows){
+  const suggestions=arrivalSuggestions(rows);
+  if(!suggestions.length)return '';
+  return `<details class="rt-arrival-panel" id="rtArrivalPanel" ${arrivalOpen?'open':''}><summary><strong>Llegadas cercanas</strong><span>${suggestions.length} ${suggestions.length===1?'sugerencia':'sugerencias'} · máximo ${NEAR_ETA_DAYS} días</span></summary><p class="rt-note">Mismo estado y llegadas estimadas cercanas. Revisa las ciudades, disponibilidad y dirección antes de planificar una salida conjunta; los bloques siguen separados por contenedor y ciudad.</p><div class="rt-arrival-list">${suggestions.map(g=>`<article class="rt-arrival-group"><header><b>${esc(g.state)}</b><span>${shortEta(g.containers[0].eta.iso)} – ${shortEta(g.containers.at(-1).eta.iso)}</span></header><div>${g.containers.map(c=>`<span class="rt-arrival-chip">Cont. ${esc(c.name)} · ETA ${shortEta(c.eta.iso)} · ${c.count} ${c.count===1?'etiqueta':'etiquetas'}</span>`).join('')}</div></article>`).join('')}</div></details>`;
+ }
+ // El selector agrupa solo la vista por ID de cliente. Los bloques logísticos conservan
+ // exactamente la agrupación por contenedor, estado y ciudad.
+ const CLIENT_PAGE_SIZE=15,MARK_PAGE_SIZE=20,ASSIGN_LIMIT=200;
+ let pickerQuery='',pickerPage=1,pickerClient='',pickerMarkPage=1;
+ const clientKey=c=>c.cliente_id!=null&&String(c.cliente_id).trim()!==''?'client:'+String(c.cliente_id):'mark:'+String(c.id);
+ function pickerGroups(){
+  const q=stateKey(pickerQuery),groups=new Map();
+  for(const c of filtered()){
+   if(q&&!stateKey(c.cliente).includes(q)&&!stateKey(c.numero).includes(q))continue;
+   const key=clientKey(c);
+   if(!groups.has(key))groups.set(key,{key,name:c.cliente||'Sin cliente',rows:[]});
+   groups.get(key).rows.push(c);
+  }
+  return [...groups.values()]; // conservar orden operativo de los candidatos
+ }
+ function pickerModel(){
+  const groups=pickerGroups(),pageCount=Math.max(1,Math.ceil(groups.length/CLIENT_PAGE_SIZE));
+  pickerPage=Math.max(1,Math.min(pickerPage,pageCount));
+  const page=groups.slice((pickerPage-1)*CLIENT_PAGE_SIZE,pickerPage*CLIENT_PAGE_SIZE);
+  if(!page.some(g=>g.key===pickerClient)){pickerClient=page[0]?.key||'';pickerMarkPage=1;}
+  const active=page.find(g=>g.key===pickerClient)||null;
+  const marks=active?.rows||[],markCount=Math.max(1,Math.ceil(marks.length/MARK_PAGE_SIZE));
+  pickerMarkPage=Math.max(1,Math.min(pickerMarkPage,markCount));
+  const visibleMarks=marks.slice((pickerMarkPage-1)*MARK_PAGE_SIZE,pickerMarkPage*MARK_PAGE_SIZE);
+  return {groups,page,pageCount,active,marks,markCount,visibleMarks};
+ }
+ function pickerPager(type,page,total,items,size,label){
+  const from=items?(page-1)*size+1:0,to=Math.min(page*size,items);
+  return `<div class="rt-picker-pager"><small>${from}–${to} de ${items} ${label}</small><div><button type="button" class="btn btn-secondary btn-sm" data-rt-picker-page="${type}" data-page="${page-1}" ${page<=1?'disabled':''} aria-label="Página anterior de ${label}">‹</button><span aria-live="polite">${page} / ${total}</span><button type="button" class="btn btn-secondary btn-sm" data-rt-picker-page="${type}" data-page="${page+1}" ${page>=total?'disabled':''} aria-label="Página siguiente de ${label}">›</button></div></div>`;
+ }
+ function pickerVolume(rows){
+  const stats=planningStats(rows,detail?.ruta.bloque_cbm);
+  return stats.known?num(stats.volume/10000)+' m³':stats.marks?'CBM pendiente':'0 m³';
+ }
+ function cbmField(v){
+  return v!=null&&String(v).trim()!==''&&Number.isFinite(Number(v))&&Number(v)>=0?num(v)+' m³':'Sin CBM';
+ }
+ function pickerWorkspace(model=pickerModel()){
+  const {groups,page,pageCount,active,marks,markCount,visibleMarks}=model;
+  const all=marks.length>0&&marks.every(r=>selected.has(Number(r.id)));
+  const activeSelected=marks.filter(r=>selected.has(Number(r.id))).length;
+  const outside=selected.size-groups.reduce((n,g)=>n+g.rows.filter(r=>selected.has(Number(r.id))).length,0);
+  return `${outside>0?`<p class="rt-picker-outside" role="status">${outside} seleccionadas fuera de los filtros o búsqueda. Se incluirán al asignar.</p>`:''}<div class="rt-picker-grid"><section class="rt-picker-column" aria-label="Clientes disponibles"><div id="rtClientList" class="rt-client-list">${page.map(g=>{
+   const n=g.rows.length,checked=g.rows.filter(c=>selected.has(Number(c.id))).length;
+   return `<button type="button" class="rt-client-entry" data-rt-client="${esc(g.key)}" aria-pressed="${pickerClient===g.key}"><span class="rt-client-name">${esc(g.name)}<small>${n} ${n===1?'etiqueta':'etiquetas'}${checked?' · '+checked+' seleccionadas':''}</small></span><b>${pickerVolume(g.rows)}</b><span aria-hidden="true">›</span></button>`;
+  }).join('')||'<div class="rt-empty">No hay clientes con esta búsqueda.</div>'}</div>${pickerPager('client',pickerPage,pageCount,groups.length,CLIENT_PAGE_SIZE,'clientes')}</section><section class="rt-picker-column rt-picker-detail" aria-label="Detalle del cliente">${active?`<header class="rt-picker-client-header"><small>Detalle del cliente · resultados filtrados</small><h3>${esc(active.name)}</h3><span>${marks.length} shipping marks · ${pickerVolume(marks)} para planificar${activeSelected?' · '+activeSelected+' seleccionadas':''}</span></header><label class="rt-picker-all"><input id="rtAll" type="checkbox" aria-label="Seleccionar las ${marks.length} etiquetas de este cliente en el filtro actual" ${all?'checked':''}> Seleccionar las ${marks.length} etiquetas del cliente</label><div id="rtShipmentList" class="rt-shipment-list">${visibleMarks.map(c=>`<article class="rt-shipment-entry${selected.has(Number(c.id))?' is-selected':''}"><label class="rt-shipment-code"><input data-rt-select="${esc(c.id)}" type="checkbox" aria-label="Seleccionar ${esc(c.numero)}" ${selected.has(Number(c.id))?'checked':''}><span><b>${esc(c.numero)}</b><small class="rt-shipment-container">${esc(c.contenedor?'Cont. '+c.contenedor:'Sin contenedor')}</small>${etaDay(c.eta)?`<small>ETA ${shortEta(etaDay(c.eta).iso)}</small>`:''}</span></label><div class="rt-shipment-dest"><b>${esc(c.estado||'Sin estado')}</b><small class="${c.ciudad?'':'rt-picker-warning'}">${esc(c.ciudad||'Ciudad pendiente')}</small><small class="${c.direccion?'':'rt-picker-warning'}">${esc(c.direccion||'Dirección pendiente')}</small></div><div class="rt-shipment-cbm"><b>${cbmField(c.cbm_confirmado??c.cbm_previsto)}</b><small>${c.cbm_confirmado==null?'Previsto':'Confirmado'}</small><small>${c.cbm_confirmado==null?'Recepción pendiente':'Previsto: '+cbmField(c.cbm_previsto)}</small></div><button type="button" class="btn btn-secondary btn-sm" data-rt-dest="${esc(c.id)}">Destino</button></article>`).join('')}</div>${pickerPager('mark',pickerMarkPage,markCount,marks.length,MARK_PAGE_SIZE,'etiquetas')}`:'<div class="rt-empty">Selecciona un cliente para ver sus shipping marks.</div>'}</section></div>`;
+ }
+ function pickerPanel(locked){
+  return `<section class="rt-picker" id="rtPicker"><header class="rt-selection"><div class="rt-picker-title"><h3>Asignar envíos a una ruta</h3><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><b class="rt-picker-selected">${selected.size} seleccionados</b><small>Máximo ${ASSIGN_LIMIT} etiquetas por asignación</small></div><div class="rt-actions"><button type="button" class="btn btn-secondary" id="rtClear" ${!selected.size?'disabled':''}>Limpiar selección</button><button type="button" class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked||selected.size>ASSIGN_LIMIT?'disabled':''}>Asignar a esta ruta</button></div></header><div class="rt-picker-search"><label for="rtPickerSearch">Buscar cliente o shipping mark</label><input id="rtPickerSearch" type="search" value="${esc(pickerQuery)}" placeholder="Buscar cliente o shipping mark" autocomplete="off"></div><div id="rtPickerWorkspace">${pickerWorkspace()}</div><p class="rt-note rt-picker-help">Abre un cliente para seleccionar sus etiquetas. La selección se mantiene entre clientes y páginas; cambiar estado, contenedor o ciudad la limpia.</p></section>`;
+ }
+ function pickerScroll(){
+  return {client:$('rtClientList')?.scrollTop||0,mark:$('rtShipmentList')?.scrollTop||0,top:$('rtPicker')?.getBoundingClientRect?.().top};
+ }
+ function restorePickerScroll(pos){
+  if($('rtClientList'))$('rtClientList').scrollTop=pos.client||0;
+  if($('rtShipmentList'))$('rtShipmentList').scrollTop=pos.mark||0;
+ }
+ function focusPicker(attr,value){
+  [...document.querySelectorAll('['+attr+']')].find(el=>el.getAttribute(attr)===String(value))?.focus?.({preventScroll:true});
+ }
+ function refreshPicker(pos={client:0,mark:0}){
+  const host=$('rtPickerWorkspace');if(!host)return;
+  host.innerHTML=pickerWorkspace();bindPickerWorkspace();restorePickerScroll(pos);
+ }
+ function changeSelection(rows,checked,attr,value){
+  const before=pickerScroll(),next=new Set(selected);
+  for(const r of rows){const id=Number(r.id);if(checked)next.add(id);else next.delete(id);}
+  if(next.size>ASSIGN_LIMIT){toast('Puedes seleccionar hasta '+ASSIGN_LIMIT+' shipping marks por asignación');refreshPicker(before);return;}
+  selected=next;paint();restorePickerScroll(before);
+  const after=$('rtPicker')?.getBoundingClientRect?.().top;
+  if(Number.isFinite(before.top)&&Number.isFinite(after))window.scrollBy?.(0,after-before.top);
+  if(attr)focusPicker(attr,value);else $('rtAll')?.focus?.({preventScroll:true});
+ }
+ function bindPickerWorkspace(){
+  document.querySelectorAll('[data-rt-client]').forEach(b=>b.onclick=()=>{
+   const pos=pickerScroll();pickerClient=b.dataset.rtClient;pickerMarkPage=1;refreshPicker({client:pos.client,mark:0});focusPicker('data-rt-client',pickerClient);
+  });
+  document.querySelectorAll('[data-rt-picker-page]').forEach(b=>b.onclick=()=>{
+   const pos=pickerScroll();if(b.dataset.rtPickerPage==='client'){pickerPage=Number(b.dataset.page);pickerClient='';pickerMarkPage=1;refreshPicker();}else{pickerMarkPage=Number(b.dataset.page);refreshPicker({client:pos.client,mark:0});}
+  });
+  const marks=pickerModel().marks,all=$('rtAll');
+  if(all){const some=marks.some(c=>selected.has(Number(c.id))),every=marks.length>0&&marks.every(c=>selected.has(Number(c.id)));all.indeterminate=some&&!every;all.addEventListener('change',e=>changeSelection(marks,e.target.checked));}
+  document.querySelectorAll('[data-rt-select]').forEach(el=>el.onchange=()=>{const c=candidates.find(c=>Number(c.id)===Number(el.dataset.rtSelect));if(c)changeSelection([c],el.checked,'data-rt-select',el.dataset.rtSelect);});
+  document.querySelectorAll('[data-rt-dest]').forEach(b=>b.onclick=()=>destination(candidates.find(c=>Number(c.id)===Number(b.dataset.rtDest))));
+ }
+ function bindPicker(){
+  const input=$('rtPickerSearch');if(input)input.addEventListener('input',()=>{pickerQuery=input.value;pickerPage=1;pickerClient='';pickerMarkPage=1;refreshPicker();});
+  bindPickerWorkspace();
+ }
  function planner() {
   const rows=filtered();
   const locked=detail?.items.some(i=>!['pendiente','desasignada'].includes(i.estado));
   return `<section class="rt-panel" style="margin-top:20px"><h2>Planificar shipping marks</h2><p class="rt-note">Filtra por contenedor, destino y ciudad. Los envíos con secundarios se muestran por separado para no sumar dos veces el volumen. Completa ciudad y dirección antes de asignar.</p>
    <div class="rt-toolbar rt-planner-toolbar"><div class="field"><label for="rtContainer">Contenedor</label><select id="rtContainer"><option value="">Todos los contenedores</option>${options([...new Map(candidates.filter(c=>c.contenedor_id).map(c=>[c.contenedor_id,c])).values()],'contenedor_id','contenedor',containerId)}</select></div><div class="field"><label for="rtCity">Ciudad</label><input id="rtCity" value="${esc(city)}" placeholder="Buscar ciudad"></div><button class="btn btn-secondary" id="rtFilter">Aplicar filtros</button></div>
-   ${mapPanel()}${stateTabs()}${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm,selected.size?'Estimación de los envíos seleccionados':'Estimación de carga')}<div class="rt-selection"><b>${selected.size} seleccionados</b><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><button class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked?'disabled':''}>Asignar a esta ruta</button><button class="btn btn-secondary" id="rtClear">Limpiar selección</button></div>
-   <div class="rt-scroll"><table class="rt-table"><thead><tr><th><input id="rtAll" type="checkbox" aria-label="Seleccionar envíos visibles" ${rows.length&&rows.every(r=>selected.has(Number(r.id)))?'checked':''}></th><th>Shipping mark</th><th>Contenedor</th><th>Destino</th><th>CBM</th><th></th></tr></thead><tbody>${rows.map(c=>`<tr><td><input data-rt-select="${c.id}" type="checkbox" aria-label="Seleccionar ${esc(c.numero)}" ${selected.has(Number(c.id))?'checked':''}></td><td><b>${esc(c.numero)}</b><small>${esc(c.cliente)}</small></td><td>${esc(c.contenedor||'Sin contenedor')}<small></small></td><td>${esc(c.estado||'Sin estado')}<small>${esc(c.ciudad||'Ciudad pendiente')}</small><small>${esc(c.direccion||'Dirección pendiente')}</small></td><td>${num(c.cbm_previsto)} previstos<small>${c.cbm_confirmado==null?'Recepción pendiente':num(c.cbm_confirmado)+' confirmados'}</small></td><td><button class="btn btn-secondary btn-sm" data-rt-dest="${c.id}">Destino</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="rt-empty">No hay envíos disponibles con estos filtros.</div></td></tr>'}</tbody></table></div></section>`;
+   ${mapPanel()}${stateTabs()}${arrivalPanel(rows)}${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm,selected.size?'Estimación de los envíos seleccionados':'Estimación de carga')}${pickerPanel(locked)}</section>`;
  }
  function routeDetail() {
   if (!detail) return '<div class="rt-empty">Crea una ruta para comenzar a planificar.</div>';
@@ -176,6 +302,7 @@
   $('rtFilter')?.addEventListener('click',()=>applyFilters(state,true));
   document.querySelectorAll('[data-rt-state]').forEach(b=>b.onclick=()=>applyFilters(b.dataset.rtState));
   const map=$('rtMapPanel');if(map)map.addEventListener('toggle',()=>{if($('rtMapPanel')===map)mapOpen=map.open;});
+  const arrivals=$('rtArrivalPanel');if(arrivals)arrivals.addEventListener('toggle',()=>{if($('rtArrivalPanel')===arrivals)arrivalOpen=arrivals.open;});
   document.querySelectorAll('[data-rt-map-state]').forEach(b=>{
    const choose=()=>applyFilters(b.dataset.rtMapState,false,true);
    b.onclick=choose;
@@ -183,11 +310,10 @@
   });
   document.querySelectorAll('[data-rt-map-reset]').forEach(b=>b.onclick=()=>applyFilters('',false,true));
   document.querySelectorAll('[data-rt-block]').forEach(b=>b.onclick=()=>showBlock(b.dataset.rtBlock,b));
-  document.querySelectorAll('[data-rt-select]').forEach(el=>el.onchange=()=>{el.checked?selected.add(Number(el.dataset.rtSelect)):selected.delete(Number(el.dataset.rtSelect));paint();});
-  $('rtAll')?.addEventListener('change',e=>{filtered().forEach(c=>e.target.checked?selected.add(Number(c.id)):selected.delete(Number(c.id)));paint();});
-  $('rtClear')?.addEventListener('click',()=>{selected.clear();paint();});
+  bindPicker();
+  $('rtClear')?.addEventListener('click',()=>{const pos=pickerScroll();selected.clear();paint();restorePickerScroll(pos);const after=$('rtPicker')?.getBoundingClientRect?.().top;if(Number.isFinite(pos.top)&&Number.isFinite(after))window.scrollBy?.(0,after-pos.top);});
   $('rtAssign')?.addEventListener('click',async e=>{e.target.disabled=true;try{await send('/'+routeId+'/asignaciones',{etiquetaIds:[...selected]});selected.clear();await load();toast('Shipping marks asignados');}catch(err){toast(err.message);e.target.disabled=false;}});
-  document.querySelectorAll('[data-rt-dest]').forEach(b=>b.onclick=()=>destination(candidates.find(c=>Number(c.id)===Number(b.dataset.rtDest))));
+
   const bindings=[['receive',receive],['status',status],['deadline',i=>deadline(i)],['remove',remove]];
   for(const [attr,fn] of bindings) document.querySelectorAll(`[data-rt-${attr}]`).forEach(b=>b.onclick=()=>fn(detail.items.find(i=>Number(i.id)===Number(b.getAttribute('data-rt-'+attr)))));
   $('rtRouteDeadline')?.addEventListener('click',()=>deadline());$('rtPlan')?.addEventListener('click',()=>planRoute());
@@ -227,5 +353,5 @@
  }
  function remove(i) {reasonModal('Desasignar · '+i.numero,motivo=>send('/items/'+i.id,{motivo},'DELETE'));}
  // Solo actualiza fuera de formularios: la tarea del servidor genera alertas aunque el panel esté cerrado.
- setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block],#rtMapPanel summary,#rtMapPanel [role=button],#rtMapPanel button'))load();},60000);
+ setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block],#rtMapPanel summary,#rtMapPanel [role=button],#rtMapPanel button,#rtPicker button'))load();},60000);
 })();
