@@ -49,26 +49,59 @@
   } catch(e) { if(token===epoch&&currentView==='routes'&&$('page')) $('page').innerHTML=`<div class="rt-error">${esc(e.message)}<p><button class="btn btn-secondary" id="rtRetry">Reintentar</button></p></div>`; $('rtRetry')?.addEventListener('click',load); }
  }
  function filtered() {return candidates.filter(c=>(!containerId||String(c.contenedor_id||'')===containerId)&&(!state||c.estado===state)&&(!city||String(c.ciudad||'').toLocaleLowerCase('es').includes(city.toLocaleLowerCase('es'))));}
- function summary(rows,limit=5) {
+ // Los bloques se calculan con la misma capacidad, precisión, orden y claves de agrupación.
+ let blockDetails = new Map();
+ function summary(rows,limit=5,context='Estimación de carga') {
   const capacity=Math.round(Number(limit||5)*10000),groups=new Map();
   for(const r of rows){
    const key=JSON.stringify([r.contenedor_id||null,r.estado||r.area_destino||'',r.ciudad||'']);
-   if(!groups.has(key))groups.set(key,{label:(r.contenedor||'Sin contenedor')+' · '+(r.estado||r.area_destino||'Sin estado')+' · '+(r.ciudad||'Sin ciudad'),blocks:[],unknown:[]});
+   if(!groups.has(key))groups.set(key,{container:r.contenedor||'',state:r.estado||r.area_destino||'Sin estado',city:r.ciudad||'Sin ciudad',blocks:[],unknown:[]});
    const g=groups.get(key), raw=r.cbm_confirmado??r.cbm_previsto;
    if(raw==null||raw===''||!Number.isFinite(Number(raw))||Number(raw)<0){g.unknown.push(r.numero);continue;}
    const volume=Math.round(Number(raw)*10000);
    let block=g.blocks.at(-1);
    if(!block||block.volume+volume>capacity||block.volume>=capacity){block={volume:0,marks:[]};g.blocks.push(block);}
-   block.volume+=volume;block.marks.push(r.numero);
+   block.volume+=volume;block.marks.push({number:r.numero,client:r.cliente,volume,confirmed:r.cbm_confirmado!=null});
   }
-  return `<div class="rt-summary">${[...groups.values()].map(g=>`<span><b>${esc(g.label)}</b><br>${g.blocks.length} bloque(s)<br>${g.blocks.map((b,i)=>'Bloque '+(i+1)+' · '+num(b.volume/10000)+' m³ · '+esc(b.marks.join(', '))+(b.volume>capacity?' · excede capacidad':'')).join('<br>')}${g.unknown.length?'<br>CBM pendiente: '+esc(g.unknown.join(', ')):''}</span>`).join('')}</div>`;
+  if(!groups.size)return '<div class="rt-empty rt-blocks-empty">No hay bloques con estos filtros.</div>';
+  return `<div class="rt-blocks"><div class="rt-blocks-heading"><h3>Bloques por destino</h3><span>${esc(context)} · bloques de ${num(capacity/10000)} m³</span></div><div class="rt-block-grid">${[...groups.values()].map(g=>`<article class="rt-block-card"><header class="rt-block-card-head"><div class="rt-block-dest"><strong>${esc(g.state)}</strong><small>${esc(g.city)}</small></div><span class="rt-block-container">${g.container?'Contenedor '+esc(g.container):'Sin contenedor'}</span><span class="rt-block-count">${g.blocks.length} ${g.blocks.length===1?'bloque':'bloques'}</span></header><div class="rt-block-rows">${g.blocks.map((b,i)=>{
+   const id=String(blockDetails.size+1),over=b.volume>capacity;
+   blockDetails.set(id,{group:g,block:b,index:i+1,capacity,context});
+   return `<div class="rt-block-row${over?' rt-block-over':''}"><span class="rt-block-index">B${i+1}</span><button type="button" class="rt-block-volume" data-rt-block="${id}" title="Ver shipping marks del bloque ${i+1}" aria-label="Ver detalle del bloque ${i+1} de ${esc(g.state)}: ${num(b.volume/10000)} metros cúbicos">${num(b.volume/10000)} m³ <span aria-hidden="true">›</span></button><div class="rt-block-codes">${b.marks.map(m=>`<span class="rt-block-code">${esc(m.number)}</span>`).join('')}${over?'<span class="rt-block-warning">Excede capacidad</span>':''}</div></div>`;
+  }).join('')}${g.unknown.length?`<div class="rt-block-pending"><b>CBM pendiente:</b> ${g.unknown.map(n=>`<span class="rt-block-code">${esc(n)}</span>`).join('')}</div>`:''}</div></article>`).join('')}</div></div>`;
+ }
+ function showBlock(id,trigger){
+  const item=blockDetails.get(String(id));
+  if(!item)return;
+  const {group:g,block:b,index,capacity,context}=item;
+  const heading='Bloque '+index+' · '+g.state;
+  const close=()=>{closeModal();trigger?.focus?.();};
+  openModal(esc(heading),`<div class="rt-block-modal"><p class="rt-note">${esc(g.city)} · ${g.container?'Contenedor '+esc(g.container):'Sin contenedor'} · ${esc(context)}</p><div class="rt-block-modal-total"><div><small>Volumen del bloque</small><strong>${num(b.volume/10000)} m³</strong></div><div><small>Shipping marks</small><strong>${b.marks.length}</strong></div></div>${b.volume>capacity?`<p class="rt-alert">Excede capacidad de ${num(capacity/10000)} m³</p>`:''}<div class="rt-scroll"><table class="rt-table rt-block-detail"><thead><tr><th>Shipping mark</th><th>Cliente</th><th>Volumen usado</th><th>Origen del CBM</th></tr></thead><tbody>${b.marks.map(m=>`<tr><td><b>${esc(m.number)}</b></td><td>${esc(m.client||'—')}</td><td>${num(m.volume/10000)} m³</td><td>${m.confirmed?'Confirmado':'Previsto'}</td></tr>`).join('')}</tbody></table></div><p class="rt-note">El volumen mostrado corresponde a esta estimación, no es una asignación ni una confirmación de carga.</p></div>`,'<button type="button" class="btn btn-secondary" id="rtBlockClose">Cerrar</button>');
+  $('rtBlockClose')?.addEventListener('click',close);
+  if($('closeModal'))$('closeModal').onclick=close;
+  $('rtBlockClose')?.focus?.();
+ }
+ function stateTabs(){
+  const actual=[...new Set(candidates.map(c=>c.estado).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
+  const all=[...new Set([...actual,...(state?[state]:[]),...VENEZUELA_STATES])];
+  return `<div class="rt-state-filter"><b>Estado de destino</b><div class="rt-state-tabs" role="group" aria-label="Filtrar por estado de destino">${['',...all].map(s=>`<button type="button" data-rt-state="${esc(s)}" aria-pressed="${state===s}">${esc(s||'Todos los estados')}</button>`).join('')}</div></div>`;
+ }
+ function applyFilters(nextState,refresh=false){
+  containerId=$('rtContainer')?.value||'';
+  city=$('rtCity')?.value.trim()||'';
+  state=nextState;
+  selected.clear();
+  if(refresh)load();else{
+   paint();
+   [...document.querySelectorAll('[data-rt-state]')].find(b=>b.dataset.rtState===state)?.focus?.();
+  }
  }
  function planner() {
   const rows=filtered();
   const locked=detail?.items.some(i=>!['pendiente','desasignada'].includes(i.estado));
   return `<section class="rt-panel" style="margin-top:20px"><h2>Planificar shipping marks</h2><p class="rt-note">Filtra por contenedor, destino y ciudad. Los envíos con secundarios se muestran por separado para no sumar dos veces el volumen. Completa ciudad y dirección antes de asignar.</p>
-   <div class="rt-toolbar"><div class="field"><label for="rtContainer">Contenedor</label><select id="rtContainer"><option value="">Todos los contenedores</option>${options([...new Map(candidates.filter(c=>c.contenedor_id).map(c=>[c.contenedor_id,c])).values()],'contenedor_id','contenedor',containerId)}</select></div><div class="field"><label for="rtState">Estado de destino</label><select id="rtState"><option value="">Todos los estados</option>${VENEZUELA_STATES.map(s=>`<option ${state===s?'selected':''}>${esc(s)}</option>`).join('')}</select></div><div class="field"><label for="rtCity">Ciudad</label><input id="rtCity" value="${esc(city)}" placeholder="Buscar ciudad"></div><button class="btn btn-secondary" id="rtFilter">Aplicar filtros</button></div>
-   ${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm)}<div class="rt-selection"><b>${selected.size} seleccionados</b><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><button class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked?'disabled':''}>Asignar a esta ruta</button><button class="btn btn-secondary" id="rtClear">Limpiar selección</button></div>
+   <div class="rt-toolbar rt-planner-toolbar"><div class="field"><label for="rtContainer">Contenedor</label><select id="rtContainer"><option value="">Todos los contenedores</option>${options([...new Map(candidates.filter(c=>c.contenedor_id).map(c=>[c.contenedor_id,c])).values()],'contenedor_id','contenedor',containerId)}</select></div><div class="field"><label for="rtCity">Ciudad</label><input id="rtCity" value="${esc(city)}" placeholder="Buscar ciudad"></div><button class="btn btn-secondary" id="rtFilter">Aplicar filtros</button></div>
+   ${stateTabs()}${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm,selected.size?'Estimación de los envíos seleccionados':'Estimación de carga')}<div class="rt-selection"><b>${selected.size} seleccionados</b><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><button class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked?'disabled':''}>Asignar a esta ruta</button><button class="btn btn-secondary" id="rtClear">Limpiar selección</button></div>
    <div class="rt-scroll"><table class="rt-table"><thead><tr><th><input id="rtAll" type="checkbox" aria-label="Seleccionar envíos visibles" ${rows.length&&rows.every(r=>selected.has(Number(r.id)))?'checked':''}></th><th>Shipping mark</th><th>Contenedor</th><th>Destino</th><th>CBM</th><th></th></tr></thead><tbody>${rows.map(c=>`<tr><td><input data-rt-select="${c.id}" type="checkbox" aria-label="Seleccionar ${esc(c.numero)}" ${selected.has(Number(c.id))?'checked':''}></td><td><b>${esc(c.numero)}</b><small>${esc(c.cliente)}</small></td><td>${esc(c.contenedor||'Sin contenedor')}<small></small></td><td>${esc(c.estado||'Sin estado')}<small>${esc(c.ciudad||'Ciudad pendiente')}</small><small>${esc(c.direccion||'Dirección pendiente')}</small></td><td>${num(c.cbm_previsto)} previstos<small>${c.cbm_confirmado==null?'Recepción pendiente':num(c.cbm_confirmado)+' confirmados'}</small></td><td><button class="btn btn-secondary btn-sm" data-rt-dest="${c.id}">Destino</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="rt-empty">No hay envíos disponibles con estos filtros.</div></td></tr>'}</tbody></table></div></section>`;
  }
  function routeDetail() {
@@ -79,13 +112,14 @@
   const puedeCompletar=active.every(i=>i.estado==='pendiente')||(planPendiente&&!active.some(i=>movimientos.includes(i.estado))&&!detail.historial.some(h=>movimientos.includes(h.accion)));
   return `<div class="rt-head"><div><span class="rt-kicker">Salida #${r.id}</span><h2 style="margin:6px 0">${esc(r.nombre)}</h2><span class="rt-pill ${active.length&&active.length===delivered?'good':''}">${active.length&&active.length===delivered?'Completada':delivered+' / '+active.length+' entregados'}</span></div><div class="rt-actions">${manager()?'<button class="btn btn-secondary btn-sm" id="rtRouteDeadline">Reprogramar plazo</button>':''}${puedeCompletar?'<button class="btn btn-secondary btn-sm" id="rtPlan">Completar plan de ruta</button>':''}<button class="btn btn-secondary btn-sm" id="rtExport">Exportar manifiesto</button></div></div>
    ${planPendiente?'<div class="rt-alert">Completa la salida y el plazo antes de cargar o iniciar entregas. Puedes confirmar recepción y registrar incidencias.</div>':''}
-   <p class="rt-note">Salida: ${date(r.salida)}<br>Tiempo de ruta: ${r.dias_ruta?esc(r.dias_ruta)+' días':'Sin definir'} · límite: ${date(r.plazo)}<br>Camiones: ${r.cantidad_camiones?esc(r.cantidad_camiones):'Sin definir'} ${esc(r.tipo_camion||'')} · bloques de ${num(r.bloque_cbm||5)} m³</p>${summary(active.map(i=>({...i,estado:i.area_destino})),r.bloque_cbm)}
+   <p class="rt-note">Salida: ${date(r.salida)}<br>Tiempo de ruta: ${r.dias_ruta?esc(r.dias_ruta)+' días':'Sin definir'} · límite: ${date(r.plazo)}<br>Camiones: ${r.cantidad_camiones?esc(r.cantidad_camiones):'Sin definir'} ${esc(r.tipo_camion||'')} · bloques de ${num(r.bloque_cbm||5)} m³</p>${summary(active.map(i=>({...i,estado:i.area_destino})),r.bloque_cbm,'Estimación de los envíos asignados')}
    ${alerts.map(a=>`<div class="rt-alert"><b>${a.tipo==='no_llego'?'No llegó':'Entrega vencida'} · ${esc(a.numero)}</b><p>${date(a.creado_en)}</p>${manager()?`<button class="btn btn-secondary btn-sm" data-rt-alert="${a.id}">Resolver alerta</button>`:''}</div>`).join('')}
    ${active.map(i=>`<article class="rt-item"><div class="rt-item-head"><b>${esc(i.numero)} · ${esc(i.cliente)}</b>${pill(i.estado)}</div><p>${esc(i.area_destino||'')} · ${esc(i.ciudad||'')}<br>Contenedor: ${esc(i.contenedor||'Sin contenedor')}<br>${esc(i.direccion||'')} ${i.telefono?'<br>Contacto: '+esc(i.telefono):''}</p><p class="rt-note">${i.cbm_confirmado==null?'Recepción en Venezuela pendiente':num(i.cbm_confirmado)+' m³ recibidos en Venezuela'} · plazo ${date(i.plazo)} ${i.plazo_propio?'(individual)':'(de la ruta)'}</p><div class="rt-actions">${i.activo?`${i.cbm_confirmado==null&&['pendiente','no_llego','extraviada','novedad'].includes(i.estado)?`<button class="btn btn-secondary btn-sm" data-rt-receive="${i.id}">Confirmar recepción</button>`:''}<button class="btn btn-primary btn-sm" data-rt-status="${i.id}">Actualizar entrega</button>${manager()?`<button class="btn btn-secondary btn-sm" data-rt-deadline="${i.id}">Plazo individual</button>${i.estado==='pendiente'?`<button class="btn btn-secondary btn-sm" data-rt-remove="${i.id}">Desasignar</button>`:''}`:''}`:''}</div></article>`).join('')||'<div class="rt-empty">Esta salida todavía no tiene shipping marks.</div>'}
    <details style="margin-top:16px"><summary>Historial y alertas resueltas (${detail.historial.length})</summary><div class="rt-history">${detail.historial.map(h=>`<p><b>${esc(names[h.accion]||h.accion.replaceAll('_',' '))}</b> · ${esc(h.usuario||'Sistema')}<br>${esc(h.detalle)}<small class="rt-note"> · ${date(h.creado_en)}</small></p>`).join('')}${detail.alertas.filter(a=>a.resuelta_en).map(a=>`<p>Alerta de ${esc(a.numero)} resuelta: ${esc(a.resolucion)} · ${date(a.resuelta_en)}</p>`).join('')}</div></details>`;
  }
  function paint() {
   if(currentView!=='routes'||!$('page'))return;
+  blockDetails=new Map();
   $('page').innerHTML=`<div id="rtRoot"><header class="rt-head"><div><span class="rt-kicker">Logística · Venezuela</span><h1>Rutas de entrega</h1><p>${warehouse()?'Consulta y ejecuta las salidas de tu almacén.':'Organiza los envíos por zona y acompaña cada entrega.'}</p></div><div class="rt-actions"><button class="btn btn-secondary" id="rtRefresh">Actualizar</button>${manager()?'<button class="btn btn-secondary" id="rtConfig">Plantillas y almacenes</button><button class="btn btn-primary" id="rtNew">+ Nueva salida</button>':''}</div></header>
    <div class="rt-metrics"><div class="rt-metric"><strong>${routes.filter(r=>!r.completada).length}</strong><span>Rutas abiertas</span></div><div class="rt-metric"><strong>${routes.reduce((n,r)=>n+Number(r.envios)-Number(r.entregados),0)}</strong><span>Entregas pendientes</span></div><div class="rt-metric"><strong>${routes.reduce((n,r)=>n+Number(r.alertas),0)}</strong><span>Alertas por atender</span></div></div>
    ${warehouse()&&!config.almacenId?'<div class="rt-alert">Tu usuario todavía no tiene un almacén asignado. El administrador puede vincularlo desde Plantillas y almacenes.</div>':''}
@@ -93,7 +127,9 @@
   $('rtRefresh').onclick=load;
   $('rtConfig')?.addEventListener('click',configuration);$('rtNew')?.addEventListener('click',newRoute);
   document.querySelectorAll('[data-rt-route]').forEach(b=>b.onclick=()=>{routeId=Number(b.dataset.rtRoute);load();});
-  $('rtFilter')?.addEventListener('click',()=>{containerId=$('rtContainer').value;state=$('rtState').value;city=$('rtCity').value.trim();selected.clear();load();});
+  $('rtFilter')?.addEventListener('click',()=>applyFilters(state,true));
+  document.querySelectorAll('[data-rt-state]').forEach(b=>b.onclick=()=>applyFilters(b.dataset.rtState));
+  document.querySelectorAll('[data-rt-block]').forEach(b=>b.onclick=()=>showBlock(b.dataset.rtBlock,b));
   document.querySelectorAll('[data-rt-select]').forEach(el=>el.onchange=()=>{el.checked?selected.add(Number(el.dataset.rtSelect)):selected.delete(Number(el.dataset.rtSelect));paint();});
   $('rtAll')?.addEventListener('change',e=>{filtered().forEach(c=>e.target.checked?selected.add(Number(c.id)):selected.delete(Number(c.id)));paint();});
   $('rtClear')?.addEventListener('click',()=>{selected.clear();paint();});
@@ -138,5 +174,5 @@
  }
  function remove(i) {reasonModal('Desasignar · '+i.numero,motivo=>send('/items/'+i.id,{motivo},'DELETE'));}
  // Solo actualiza fuera de formularios: la tarea del servidor genera alertas aunque el panel esté cerrado.
- setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select'))load();},60000);
+ setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block]'))load();},60000);
 })();

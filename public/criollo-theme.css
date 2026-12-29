@@ -534,3 +534,8 @@ h1, h2, h3 { color: var(--ink); }
   .cx-sm-toolbar .cx-find, .cx-sm-advisor { flex-basis: 100%; }
   .cx-sm-advisors { flex-basis: 100%; }
 }
+
+/* El gráfico de cada shipping mark abre su detalle, sin cambiar el tamaño de la tarjeta. */
+.cx-label-media-open { width: 100%; min-width: 0; min-height: 0; box-sizing: border-box; border: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.cx-label-media-open:hover { background: var(--sand-2); }
+.cx-label-media-open:focus-visible { outline: 3px solid var(--ink); outline-offset: -4px; }
