@@ -48,10 +48,20 @@
    detail=d;paint();
   } catch(e) { if(token===epoch&&currentView==='routes'&&$('page')) $('page').innerHTML=`<div class="rt-error">${esc(e.message)}<p><button class="btn btn-secondary" id="rtRetry">Reintentar</button></p></div>`; $('rtRetry')?.addEventListener('click',load); }
  }
- function filtered() {return candidates.filter(c=>(!containerId||String(c.contenedor_id||'')===containerId)&&(!state||c.estado===state)&&(!city||String(c.ciudad||'').toLocaleLowerCase('es').includes(city.toLocaleLowerCase('es'))));}
+ const stateKey=v=>String(v||'').trim().normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+ const officialNames=new Map(VENEZUELA_STATES.map(n=>[stateKey(n),n]));
+ function canonicalState(v){
+  const key=stateKey(v);
+  if(key==='vargas')return 'La Guaira';
+  if(key==='caracas')return 'Distrito Capital';
+  return officialNames.get(key)||String(v||'').trim();
+ }
+ function filteredBase(){return candidates.filter(c=>(!containerId||String(c.contenedor_id||'')===containerId)&&(!city||String(c.ciudad||'').toLocaleLowerCase('es').includes(city.toLocaleLowerCase('es'))));}
+ function filtered(){return filteredBase().filter(c=>!state||canonicalState(c.estado)===state);}
+ let mapOpen=true;
  // Los bloques se calculan con la misma capacidad, precisión, orden y claves de agrupación.
  let blockDetails = new Map();
- function summary(rows,limit=5,context='Estimación de carga') {
+ function groupRows(rows,limit=5) {
   const capacity=Math.round(Number(limit||5)*10000),groups=new Map();
   for(const r of rows){
    const key=JSON.stringify([r.contenedor_id||null,r.estado||r.area_destino||'',r.ciudad||'']);
@@ -63,6 +73,10 @@
    if(!block||block.volume+volume>capacity||block.volume>=capacity){block={volume:0,marks:[]};g.blocks.push(block);}
    block.volume+=volume;block.marks.push({number:r.numero,client:r.cliente,volume,confirmed:r.cbm_confirmado!=null});
   }
+  return {capacity,groups};
+ }
+ function summary(rows,limit=5,context='Estimación de carga') {
+  const {capacity,groups}=groupRows(rows,limit);
   if(!groups.size)return '<div class="rt-empty rt-blocks-empty">No hay bloques con estos filtros.</div>';
   return `<div class="rt-blocks"><div class="rt-blocks-heading"><h3>Bloques por destino</h3><span>${esc(context)} · bloques de ${num(capacity/10000)} m³</span></div><div class="rt-block-grid">${[...groups.values()].map(g=>`<article class="rt-block-card"><header class="rt-block-card-head"><div class="rt-block-dest"><strong>${esc(g.state)}</strong><small>${esc(g.city)}</small></div><span class="rt-block-container">${g.container?'Contenedor '+esc(g.container):'Sin contenedor'}</span><span class="rt-block-count">${g.blocks.length} ${g.blocks.length===1?'bloque':'bloques'}</span></header><div class="rt-block-rows">${g.blocks.map((b,i)=>{
    const id=String(blockDetails.size+1),over=b.volume>capacity;
@@ -81,19 +95,51 @@
   if($('closeModal'))$('closeModal').onclick=close;
   $('rtBlockClose')?.focus?.();
  }
+ function planningStats(rows,limit){
+  const {groups}=groupRows(rows,limit);
+  let volume=0,forecast=0,confirmed=0,unknown=0,blocks=0,known=0;
+  for(const g of groups.values()){
+   unknown+=g.unknown.length;blocks+=g.blocks.length;
+   for(const b of g.blocks)for(const m of b.marks){known++;volume+=m.volume;if(m.confirmed)confirmed+=m.volume;else forecast+=m.volume;}
+  }
+  return {marks:rows.length,volume,forecast,confirmed,unknown,blocks,known};
+ }
+ function mapPanel(){
+  const geo=window.CatayRutaGeo;
+  if(!geo?.regions?.length)return ''; // La lista de estados siempre sigue disponible.
+  const base=filteredBase(),limit=detail?.ruta.bloque_cbm;
+  const rowsByState=new Map();
+  for(const c of base){
+   const key=canonicalState(c.estado);
+   if(!rowsByState.has(key))rowsByState.set(key,[]);
+   rowsByState.get(key).push(c);
+  }
+  const visible=state?rowsByState.get(state)||[]:base;
+  const stats=planningStats(visible,limit);
+  const knownText=stats.known?num(stats.volume/10000)+' m³':stats.marks?'Sin CBM conocido':'0 m³';
+  const unmapped=visible.filter(c=>!officialNames.has(stateKey(canonicalState(c.estado)))).length;
+  return `<details class="rt-map-panel" id="rtMapPanel" ${mapOpen?'open':''}><summary><span>Mapa de destinos</span><span class="rt-map-toggle"><span class="rt-map-hide">Ocultar mapa</span><span class="rt-map-show">Mostrar mapa</span></span></summary><div class="rt-map-layout"><div class="rt-map-graphic"><svg class="rt-map-svg" viewBox="${esc(geo.viewBox)}" xmlns="http://www.w3.org/2000/svg" aria-label="Mapa interactivo de estados de Venezuela">
+   ${geo.regions.map(region=>{
+    const n=region.name, count=rowsByState.get(n)?.length||0, active=state===n;
+    const rs=planningStats(rowsByState.get(n)||[],limit);
+    const caption=n+' · '+count+' shipping marks por planificar · '+(rs.known?num(rs.volume/10000)+' m³':count?'sin CBM conocido':'0 m³')+(rs.unknown?' · '+rs.unknown+' sin CBM':'');
+    return region.filterable?`<path class="rt-map-region${count?' has-data':''}${active?' is-selected':''}" d="${esc(region.path)}" fill-rule="evenodd" vector-effect="non-scaling-stroke" data-rt-map-state="${esc(n)}" role="button" tabindex="0" aria-pressed="${active}" aria-label="${esc(caption)}"><title>${esc(caption)}</title></path>`:`<path class="rt-map-neutral" d="${esc(region.path)}" fill-rule="evenodd" vector-effect="non-scaling-stroke"><title>${esc(n)} · referencia geográfica</title></path>`;
+   }).join('')}</svg><div class="rt-map-legend"><span><i class="rt-map-swatch has-data"></i> Con envíos</span><span><i class="rt-map-swatch"></i> Sin envíos</span><span><i class="rt-map-swatch is-selected"></i> Seleccionado</span></div></div><aside class="rt-map-info" aria-live="polite"><small>Envíos por planificar</small><h3>${esc(state||'Todos los estados')}</h3><dl><div><dt>Shipping marks</dt><dd data-rt-map-count>${stats.marks}</dd></div><div><dt>CBM para planificar</dt><dd data-rt-map-volume>${knownText}</dd></div><div><dt>Bloques estimados</dt><dd data-rt-map-blocks>${stats.blocks}</dd></div></dl><div class="rt-map-volume-note"><span>Confirmado: ${num(stats.confirmed/10000)} m³</span><span>Previsto utilizado: ${num(stats.forecast/10000)} m³</span>${stats.unknown?`<span class="rt-map-warning">${stats.unknown} sin CBM conocido</span>`:''}${unmapped?`<span class="rt-map-warning">${unmapped} sin estado cartografiable (consulta la lista)</span>`:''}</div>${selected.size?'<p class="rt-note">El mapa incluye todos los candidatos de este filtro; los bloques inferiores muestran solo tu selección manual.</p>':''}<button type="button" class="btn btn-secondary btn-sm" data-rt-map-reset="">Ver todos los estados</button></aside></div><p class="rt-map-credit">Límites referenciales de operación (2020): <a href="https://www.geoboundaries.org/api/current/gbOpen/VEN/ADM1/" target="_blank" rel="noopener noreferrer">geoBoundaries / OCHA Venezuela / INE</a> · <a href="https://creativecommons.org/licenses/by/3.0/igo/" target="_blank" rel="noopener noreferrer">CC BY 3.0 IGO</a>. Geometría simplificada; no representa trayectos ni seguimiento de vehículos.</p></details>`;
+ }
  function stateTabs(){
-  const actual=[...new Set(candidates.map(c=>c.estado).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
+  const actual=[...new Set(candidates.map(c=>canonicalState(c.estado)).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'es'));
   const all=[...new Set([...actual,...(state?[state]:[]),...VENEZUELA_STATES])];
   return `<div class="rt-state-filter"><b>Estado de destino</b><div class="rt-state-tabs" role="group" aria-label="Filtrar por estado de destino">${['',...all].map(s=>`<button type="button" data-rt-state="${esc(s)}" aria-pressed="${state===s}">${esc(s||'Todos los estados')}</button>`).join('')}</div></div>`;
  }
- function applyFilters(nextState,refresh=false){
+ function applyFilters(nextState,refresh=false,fromMap=false){
   containerId=$('rtContainer')?.value||'';
   city=$('rtCity')?.value.trim()||'';
-  state=nextState;
+  state=canonicalState(nextState);
   selected.clear();
   if(refresh)load();else{
    paint();
-   [...document.querySelectorAll('[data-rt-state]')].find(b=>b.dataset.rtState===state)?.focus?.();
+   const region=fromMap&&state?[...document.querySelectorAll('[data-rt-map-state]')].find(b=>b.dataset.rtMapState===state):null;
+   (region||[...document.querySelectorAll('[data-rt-state]')].find(b=>b.dataset.rtState===state))?.focus?.();
   }
  }
  function planner() {
@@ -101,7 +147,7 @@
   const locked=detail?.items.some(i=>!['pendiente','desasignada'].includes(i.estado));
   return `<section class="rt-panel" style="margin-top:20px"><h2>Planificar shipping marks</h2><p class="rt-note">Filtra por contenedor, destino y ciudad. Los envíos con secundarios se muestran por separado para no sumar dos veces el volumen. Completa ciudad y dirección antes de asignar.</p>
    <div class="rt-toolbar rt-planner-toolbar"><div class="field"><label for="rtContainer">Contenedor</label><select id="rtContainer"><option value="">Todos los contenedores</option>${options([...new Map(candidates.filter(c=>c.contenedor_id).map(c=>[c.contenedor_id,c])).values()],'contenedor_id','contenedor',containerId)}</select></div><div class="field"><label for="rtCity">Ciudad</label><input id="rtCity" value="${esc(city)}" placeholder="Buscar ciudad"></div><button class="btn btn-secondary" id="rtFilter">Aplicar filtros</button></div>
-   ${stateTabs()}${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm,selected.size?'Estimación de los envíos seleccionados':'Estimación de carga')}<div class="rt-selection"><b>${selected.size} seleccionados</b><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><button class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked?'disabled':''}>Asignar a esta ruta</button><button class="btn btn-secondary" id="rtClear">Limpiar selección</button></div>
+   ${mapPanel()}${stateTabs()}${summary(selected.size?candidates.filter(c=>selected.has(Number(c.id))):rows,detail?.ruta.bloque_cbm,selected.size?'Estimación de los envíos seleccionados':'Estimación de carga')}<div class="rt-selection"><b>${selected.size} seleccionados</b><span>Ruta: ${esc(routeName(routeId))}${locked?' · ejecución iniciada; selecciona otra salida':''}</span><button class="btn btn-primary" id="rtAssign" ${!routeId||!selected.size||locked?'disabled':''}>Asignar a esta ruta</button><button class="btn btn-secondary" id="rtClear">Limpiar selección</button></div>
    <div class="rt-scroll"><table class="rt-table"><thead><tr><th><input id="rtAll" type="checkbox" aria-label="Seleccionar envíos visibles" ${rows.length&&rows.every(r=>selected.has(Number(r.id)))?'checked':''}></th><th>Shipping mark</th><th>Contenedor</th><th>Destino</th><th>CBM</th><th></th></tr></thead><tbody>${rows.map(c=>`<tr><td><input data-rt-select="${c.id}" type="checkbox" aria-label="Seleccionar ${esc(c.numero)}" ${selected.has(Number(c.id))?'checked':''}></td><td><b>${esc(c.numero)}</b><small>${esc(c.cliente)}</small></td><td>${esc(c.contenedor||'Sin contenedor')}<small></small></td><td>${esc(c.estado||'Sin estado')}<small>${esc(c.ciudad||'Ciudad pendiente')}</small><small>${esc(c.direccion||'Dirección pendiente')}</small></td><td>${num(c.cbm_previsto)} previstos<small>${c.cbm_confirmado==null?'Recepción pendiente':num(c.cbm_confirmado)+' confirmados'}</small></td><td><button class="btn btn-secondary btn-sm" data-rt-dest="${c.id}">Destino</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="rt-empty">No hay envíos disponibles con estos filtros.</div></td></tr>'}</tbody></table></div></section>`;
  }
  function routeDetail() {
@@ -129,6 +175,13 @@
   document.querySelectorAll('[data-rt-route]').forEach(b=>b.onclick=()=>{routeId=Number(b.dataset.rtRoute);load();});
   $('rtFilter')?.addEventListener('click',()=>applyFilters(state,true));
   document.querySelectorAll('[data-rt-state]').forEach(b=>b.onclick=()=>applyFilters(b.dataset.rtState));
+  const map=$('rtMapPanel');if(map)map.addEventListener('toggle',()=>{if($('rtMapPanel')===map)mapOpen=map.open;});
+  document.querySelectorAll('[data-rt-map-state]').forEach(b=>{
+   const choose=()=>applyFilters(b.dataset.rtMapState,false,true);
+   b.onclick=choose;
+   b.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();choose();}};
+  });
+  document.querySelectorAll('[data-rt-map-reset]').forEach(b=>b.onclick=()=>applyFilters('',false,true));
   document.querySelectorAll('[data-rt-block]').forEach(b=>b.onclick=()=>showBlock(b.dataset.rtBlock,b));
   document.querySelectorAll('[data-rt-select]').forEach(el=>el.onchange=()=>{el.checked?selected.add(Number(el.dataset.rtSelect)):selected.delete(Number(el.dataset.rtSelect));paint();});
   $('rtAll')?.addEventListener('change',e=>{filtered().forEach(c=>e.target.checked?selected.add(Number(c.id)):selected.delete(Number(c.id)));paint();});
@@ -174,5 +227,5 @@
  }
  function remove(i) {reasonModal('Desasignar · '+i.numero,motivo=>send('/items/'+i.id,{motivo},'DELETE'));}
  // Solo actualiza fuera de formularios: la tarea del servidor genera alertas aunque el panel esté cerrado.
- setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block]'))load();},60000);
+ setInterval(()=>{if(currentView==='routes'&&session?.token&&document.visibilityState==='visible'&&!$('modal')?.classList.contains('show')&&!selected.size&&!document.activeElement?.closest('#rtRoot input,#rtRoot select,#rtRoot [data-rt-state],#rtRoot [data-rt-block],#rtMapPanel summary,#rtMapPanel [role=button],#rtMapPanel button'))load();},60000);
 })();
