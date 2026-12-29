@@ -133,22 +133,28 @@ function labelAdvisorGroups(labels){
   }
   return [...groups.values()].sort((a,b)=>a.name.localeCompare(b.name,'es'));
 }
-function labelAdvisorTools(){
+function labelAdvisorTools(groups){
   if(me()?.role!=='admin')return '';
-  const groups=labelAdvisorGroups(scopedLabels());
-  return `<section class="card section"><h2>Etiquetas por asesor</h2><p class="muted-line">Total asignado a cada asesor, sin filtros. Incluye etiquetas principales y secundarias. En registros antiguos sin asesor se usa el del cliente.</p><div class="row" style="flex-wrap:wrap">${groups.map(g=>`<button type="button" class="btn btn-secondary" data-label-advisor="${esc(g.key)}" aria-pressed="${window.labelAdvisorFilter===g.key}">${esc(g.name)} · ${g.labels.length}</button>`).join('')||'<span class="muted">No hay asesores registrados.</span>'}</div><div class="row" style="flex-wrap:wrap;margin-top:16px"><label for="labelAdvisorFilter">Asesor</label><select id="labelAdvisorFilter"><option value="">Todos los asesores</option>${groups.map(g=>`<option value="${esc(g.key)}" ${window.labelAdvisorFilter===g.key?'selected':''}>${esc(g.name)} (${g.labels.length})</option>`).join('')}</select><label for="labelGroupByAdvisor"><input type="checkbox" id="labelGroupByAdvisor" ${window.labelGroupByAdvisor?'checked':''}> Agrupar por asesor</label></div></section>`;
+  return `<div class="cx-sm-advisor"><label for="labelAdvisorFilter">Asesor</label><select id="labelAdvisorFilter" class="cx-select"><option value="">Todos los asesores</option>${groups.map(g=>`<option value="${esc(g.key)}" ${window.labelAdvisorFilter===g.key?'selected':''}>${esc(g.name)} (${g.labels.length})</option>`).join('')}</select></div><label class="cx-sm-group" for="labelGroupByAdvisor"><input type="checkbox" id="labelGroupByAdvisor" ${window.labelGroupByAdvisor?'checked':''}> Agrupar por asesor</label>`;
+}
+function labelAdvisorSummary(groups){
+  if(me()?.role!=='admin')return '';
+  return `<section class="cx-sm-summary" aria-label="Etiquetas por asesor"><div class="cx-sm-summary-caption"><h2>Etiquetas por asesor</h2><p title="Incluye etiquetas principales y secundarias. En registros antiguos sin asesor se usa el del cliente.">Totales sin filtros · principales y secundarias</p></div><div class="cx-sm-advisors" aria-label="Totales por asesor">${groups.map(g=>`<button type="button" class="cx-sm-advisor-chip" data-label-advisor="${esc(g.key)}" aria-pressed="${window.labelAdvisorFilter===g.key}" title="${esc(g.name)} · ${g.labels.length} etiquetas"><span class="cx-sm-advisor-name">${esc(g.name)}</span><span class="cx-sm-count">${g.labels.length}</span></button>`).join('')||'<span class="muted">No hay asesores registrados.</span>'}</div></section>`;
 }
 function labelsView(){
   let ls=filterLabelsByAdvisor(scopedLabels());
   const q=safeSearchValue('labelPageSearch').trim().toLowerCase();
   if(q)ls=ls.filter(l=>`${l.number||''} ${clientName(l.clientId)||''} ${containerName(l.containerId)||''} ${l.familyCode||''} ${l.destinationState||''}`.toLowerCase().includes(q));
   const status=window.labelStatusFilter||'all';
-  const chip=(k,t)=>`<button class="cx-filter ${status===k?'is-on':''}" data-lf="${k}" type="button">${t} <span>${k==='all'?ls.length:ls.filter(l=>cxLabelGroup(l)===k).length}</span></button>`;
+  const chip=(k,t)=>`<button class="cx-filter ${status===k?'is-on':''}" data-lf="${k}" type="button" aria-pressed="${status===k}">${t} <span>${k==='all'?ls.length:ls.filter(l=>cxLabelGroup(l)===k).length}</span></button>`;
   const totalCbm=ls.reduce((s,l)=>s+(Number(l.cbmChina)||0),0).toFixed(1).replace('.',',');
-  return `${cxHead(`${ls.length} shipping marks · ${totalCbm} m³`,'Shipping marks','<button class="cx-btn" data-export="labels">Exportar CSV</button><button class="cx-btn is-solid" id="newLabel">Nueva shipping mark</button>')}
-  ${labelAdvisorTools()}
-  <div class="cx-bar"><div class="cx-filters">${chip('all','Todas')}${chip('prep','Preparando')}${chip('transit','En tránsito')}${chip('ve','En Venezuela')}${chip('facturado','Facturado')}</div><div class="cx-tools"><div class="cx-find"><input id="labelPageSearch" value="${esc(safeSearchValue('labelPageSearch'))}" placeholder="Número, cliente o contenedor" autocomplete="off" aria-label="Buscar shipping mark"></div>${sortToggleHTML('label',labelSortOrder)}</div></div>
-  <div id="labelSearchResults">${renderLabelsByClient(ls)}</div>`;
+  const groups=me()?.role==='admin'?labelAdvisorGroups(scopedLabels()):[];
+  return `<div class="cx-sm-page">
+  ${cxHead(`${ls.length} shipping marks · ${totalCbm} m³`,'Shipping marks','<button class="cx-btn" data-export="labels">Exportar CSV</button><button class="cx-btn is-solid" id="newLabel">Nueva shipping mark</button>')}
+  <section class="cx-sm-toolbar" aria-label="Filtros de shipping marks"><div class="cx-filters cx-sm-status" role="group" aria-label="Estado">${chip('all','Todas')}${chip('prep','Preparando')}${chip('transit','En tránsito')}${chip('ve','En Venezuela')}${chip('facturado','Facturado')}</div>
+  <div class="cx-tools cx-sm-controls"><div class="cx-find"><input id="labelPageSearch" value="${esc(safeSearchValue('labelPageSearch'))}" placeholder="Número, cliente o contenedor" autocomplete="off" aria-label="Buscar shipping mark"></div>${labelAdvisorTools(groups)}${sortToggleHTML('label',labelSortOrder)}</div>
+  ${labelAdvisorSummary(groups)}</section>
+  <div id="labelSearchResults">${renderLabelsByClient(ls)}</div></div>`;
 }
 
 function containersView(){
