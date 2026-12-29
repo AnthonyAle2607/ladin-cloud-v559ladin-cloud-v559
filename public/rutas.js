@@ -316,9 +316,11 @@
   const planPendiente=!r.salida||!r.plazo, movimientos=['cargada','retirada','en_camino','entregada'];
   const puedeCompletar=active.every(i=>i.estado==='pendiente')||(planPendiente&&!active.some(i=>movimientos.includes(i.estado))&&!detail.historial.some(h=>movimientos.includes(h.accion)));
   const label=routeLabel(r),done=active.length>0&&active.length===delivered,needsTruck=puedeCompletar&&(!r.tipo_camion||!r.cantidad_camiones);
+  const canDelete=manager()&&borrable(detail);
   const fields=[['Almacén',label.almacen||config.almacenes.find(a=>Number(a.id)===Number(r.almacen_id))?.nombre||'Sin definir'],['Salida',date(r.salida)],['Tiempo de ruta',r.dias_ruta?num(r.dias_ruta)+' días':'Sin definir'],['Fecha límite',date(r.plazo)],['Camiones',r.cantidad_camiones?[num(r.cantidad_camiones),r.tipo_camion].filter(Boolean).join(' · '):'Sin definir'],['Capacidad de bloque',num(r.bloque_cbm||5)+' m³']];
   return `<header class="rt-detail-head"><div><span class="rt-kicker">Salida #${esc(r.id)}</span><h2>${esc(displayRouteName(label))}</h2><div class="rt-detail-status"><span class="rt-pill ${done?'good':''}">${done?'Completada':'Abierta'}</span><span class="rt-pill">${delivered} / ${active.length} entregados</span></div></div></header>
-   <div class="rt-detail-toolbar">${planPendiente||needsTruck?`<span class="rt-plan-badge" role="status">${routeIcon('alert')} Plan de transporte pendiente</span>`:''}<div class="rt-actions">${puedeCompletar?'<button class="btn btn-primary btn-sm" id="rtPlan">Completar plan de transporte</button>':''}${manager()?'<button class="btn btn-secondary btn-sm" id="rtRouteDeadline">Reprogramar plazo</button>':''}<button class="btn btn-secondary btn-sm" id="rtExport">Exportar manifiesto</button></div></div>
+   <div class="rt-detail-toolbar">${planPendiente||needsTruck?`<span class="rt-plan-badge" role="status">${routeIcon('alert')} Plan de transporte pendiente</span>`:''}<div class="rt-actions">${puedeCompletar?'<button class="btn btn-primary btn-sm" id="rtPlan">Completar plan de transporte</button>':''}${manager()?'<button class="btn btn-secondary btn-sm" id="rtRouteDeadline">Reprogramar plazo</button>':''}<button class="btn btn-secondary btn-sm" id="rtExport">Exportar manifiesto</button>${manager()?`<button type="button" class="btn btn-danger btn-sm" id="rtDeleteRoute" ${canDelete?'':'disabled title="Solo se pueden borrar salidas sin envíos asignados, movimientos ni alertas abiertas"'}>Borrar ruta</button>`:''}</div></div>
+   ${manager()&&!canDelete?'<p class="rt-note rt-plan-hint">Solo puedes borrar rutas sin envíos asignados, movimientos ni alertas abiertas. Desasigna primero los envíos pendientes.</p>':''}
    ${planPendiente?'<p class="rt-note rt-plan-hint">Completa la salida y el plazo antes de cargar o iniciar entregas. Puedes confirmar recepción y registrar incidencias.</p>':''}
    <dl class="rt-detail-grid">${fields.map(([name,value])=>`<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>
    <section class="rt-detail-blocks"><h3>Bloques de entrega</h3>${active.length?summary(active.map(i=>({...i,estado:i.area_destino})),r.bloque_cbm,'Estimación de los envíos asignados'):`<div class="rt-empty rt-detail-empty">${routeIcon('box')}<span>No hay bloques con estos filtros.</span></div>`}</section>
@@ -359,12 +361,24 @@
   for(const [attr,fn] of bindings) document.querySelectorAll(`[data-rt-${attr}]`).forEach(b=>b.onclick=()=>fn(detail.items.find(i=>Number(i.id)===Number(b.getAttribute('data-rt-'+attr)))));
   $('rtRouteDeadline')?.addEventListener('click',()=>deadline());$('rtPlan')?.addEventListener('click',()=>planRoute());
   document.querySelectorAll('[data-rt-alert]').forEach(b=>b.onclick=()=>reasonModal('Resolver alerta',motivo=>send('/alertas/'+b.dataset.rtAlert+'/resolver',{motivo},'PUT')));
+  $('rtDeleteRoute')?.addEventListener('click',deleteRoute);
   $('rtExport')?.addEventListener('click',()=>downloadCsv('ruta-'+detail.ruta.id+'.csv',[['Shipping mark','Contenedor','Cliente','Teléfono','Estado','Ciudad','Dirección','CBM recibido','Entrega','Plazo Venezuela'],...detail.items.filter(i=>i.estado!=='desasignada').map(i=>[i.numero,i.contenedor||'',i.cliente,i.telefono||'',i.area_destino,i.ciudad,i.direccion,i.cbm_confirmado??'',names[i.estado],date(i.plazo)])]));
  }
- function modal(title,body,save,label='Guardar') {
-  openModal(esc(title),body,'<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn btn-primary" id="rtSave">'+label+'</button>');
+ function modal(title,body,save,label='Guardar',danger=false) {
+  openModal(esc(title),body,'<button class="btn btn-secondary" id="modalCancel">Cancelar</button><button class="btn '+(danger?'btn-danger':'btn-primary')+'" id="rtSave">'+label+'</button>');
   $('modalCancel').onclick=closeModal;
-  $('rtSave').onclick=async()=>{const button=$('rtSave');button.disabled=true;try{await save();closeModal();await load();toast('Cambios guardados');}catch(e){toast(e.message);button.disabled=false;}};
+  $('rtSave').onclick=async()=>{const button=$('rtSave');button.disabled=true;try{await save();closeModal();await load();toast(danger?'Ruta borrada':'Cambios guardados');}catch(e){toast(e.message);button.disabled=false;}};
+ }
+ function borrable(d){
+  return !!d&&d.items.every(i=>i.estado==='desasignada'&&!i.activo)&&d.alertas.every(a=>a.resuelta_en)&&!d.historial.some(h=>['cargada','retirada','en_camino','entregada'].includes(h.accion));
+ }
+ function deleteRoute(){
+  if(!manager()||!borrable(detail))return;
+  const r=detail.ruta, name=displayRouteName(routeLabel(r));
+  modal('Borrar ruta',`<p>¿Borrar la salida <b>#${esc(r.id)} · ${esc(name)}</b>?</p><p class="rt-note">Dejará de aparecer en las salidas programadas. Se conservan las etiquetas, recepciones y el historial de la ruta. Las rutas en ejecución o con entregas no se pueden borrar.</p>${field('rtDeleteReason','Motivo (opcional)','','text','maxlength="1000"')}`,async()=>{
+   await send('/'+r.id,{motivo:$('rtDeleteReason')?.value?.trim()||'Borrado desde el panel'},'DELETE');
+   if(Number(routeId)===Number(r.id)){routeId=null;routeQuery='';selected.clear();}
+  },'Sí, borrar ruta',true);
  }
  function reasonModal(title,fn) {modal(title,field('rtReason','Motivo / resolución','','text','maxlength="1000"'),()=>fn($('rtReason').value));}
  function destination(c) {
