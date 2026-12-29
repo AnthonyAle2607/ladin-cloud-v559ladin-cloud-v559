@@ -539,3 +539,31 @@ h1, h2, h3 { color: var(--ink); }
 .cx-label-media-open { width: 100%; min-width: 0; min-height: 0; box-sizing: border-box; border: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
 .cx-label-media-open:hover { background: var(--sand-2); }
 .cx-label-media-open:focus-visible { outline: 3px solid var(--ink); outline-offset: -4px; }
+
+/* Clientes: diez registros por página y navegación visible sobre la tabla. */
+.cx-client-page { min-width: 0; max-width: 100%; }
+.cx-client-page .cx-bar { margin-bottom: 12px; }
+.cx-client-pagination { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px 16px; padding: 10px 12px; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; min-width: 0; font-size: 13px; }
+.cx-client-pagination-range { color: var(--muted); line-height: 1.4; }
+.cx-client-pagination-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; min-width: 0; }
+.cx-client-nav-btn { min-height: 34px; padding: 0 11px; border: 1px solid var(--line); background: var(--paper); border-radius: 999px; color: var(--ink); font: 600 12px/1.3 var(--body); cursor: pointer; }
+.cx-client-nav-btn:disabled { opacity: .44; cursor: default; }
+.cx-client-nav-btn:not(:disabled):hover { border-color: var(--ink); background: var(--sand-2); }
+.cx-client-nav-btn:focus-visible, .cx-client-page-number input:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.cx-client-page-number { display: flex; gap: 5px; align-items: center; color: var(--muted); white-space: nowrap; font-size: 12px; }
+.cx-client-page-number input { width: 64px; min-width: 0; min-height: 34px; height: 34px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; text-align: center; font-variant-numeric: tabular-nums; }
+.cx-client-page .cx-table { max-height: min(60vh, 590px); overflow: auto; overscroll-behavior: contain; }
+.cx-client-page .cx-thead { position: sticky; top: 0; z-index: 1; background: var(--paper); }
+.cx-client-page .cx-row { padding-block: 9px; }
+.cx-client-page .cx-av { flex-basis: 34px; height: 34px; font-size: 16px; }
+.cx-client-page .cx-row > span { min-width: 0; overflow-wrap: anywhere; }
+.cx-client-page .cx-stencil { white-space: normal; }
+@media (max-width: 720px) {
+  .cx-client-pagination-controls { width: 100%; justify-content: flex-start; }
+  .cx-client-page .cx-find { max-width: 100%; min-width: 0; }
+  .cx-client-page .cx-find input { min-width: 0; }
+  .cx-client-page .cx-select { max-width: 100%; }
+}
+@media (pointer: coarse) {
+  .cx-client-nav-btn, .cx-client-page-number input { min-height: 44px; }
+}

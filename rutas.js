@@ -50,6 +50,9 @@ function registrar(app, { db, auth }) {
   const r = (await q.query(`SELECT * FROM rutas WHERE id=$1${lock ? ' FOR UPDATE' : ''}`, [id(routeId)])).rows[0];
   if (!r) fail('Ruta no encontrada', 404);
   if (user.rol === 'almacen' && (!r.almacen_id || Number(await wh(q, user)) !== Number(r.almacen_id))) fail('Esta ruta pertenece a otro almacén', 403);
+  // Leer el marcador después de adquirir el bloqueo: una asignación que esperó
+  // a que termine el borrado no puede usar una instantánea anterior al borrado.
+  if ((await q.query("SELECT id FROM rutas_historial WHERE ruta_id=$1 AND accion='ruta_eliminada' LIMIT 1", [r.id])).rows.length) fail('Ruta eliminada', 404);
   return r;
  }
  async function item(q, user, itemId) {
@@ -144,7 +147,8 @@ function registrar(app, { db, auth }) {
    (SELECT COUNT(*) FROM rutas_items i WHERE i.ruta_id=r.id AND i.estado='entregada') AS entregados,
    (SELECT COUNT(*) FROM rutas_alertas al JOIN rutas_items i ON i.id=al.item_id WHERE i.ruta_id=r.id AND al.resuelta_en IS NULL) AS alertas
    FROM rutas r LEFT JOIN rutas_almacenes a ON a.id=r.almacen_id LEFT JOIN rutas_plantillas p ON p.id=r.plantilla_id
-   ${req.user.rol === 'almacen' ? 'WHERE r.almacen_id=$1' : ''} ORDER BY r.salida DESC,r.id DESC`, req.user.rol === 'almacen' ? [wid || 0] : [])).rows.map(r => ({ ...r, estados: r.estados ? JSON.parse(r.estados) : [], completada: Number(r.envios) > 0 && Number(r.envios) === Number(r.entregados) }));
+   WHERE NOT EXISTS(SELECT 1 FROM rutas_historial h WHERE h.ruta_id=r.id AND h.accion='ruta_eliminada')
+   ${req.user.rol === 'almacen' ? 'AND r.almacen_id=$1' : ''} ORDER BY r.salida DESC,r.id DESC`, req.user.rol === 'almacen' ? [wid || 0] : [])).rows.map(r => ({ ...r, estados: r.estados ? JSON.parse(r.estados) : [], completada: Number(r.envios) > 0 && Number(r.envios) === Number(r.entregados) }));
  }));
  app.get('/api/rutas/:id', auth, operativo, wrap(async req => {
   const r = await ruta(db, req.user, req.params.id); await revisarVencimientos(db);
@@ -157,6 +161,20 @@ function registrar(app, { db, auth }) {
   const history = (await db.query('SELECT h.*,u.nombre AS usuario FROM rutas_historial h LEFT JOIN usuarios u ON u.id=h.usuario_id WHERE h.ruta_id=$1 ORDER BY h.id DESC', [r.id])).rows;
   return { ruta: r, items, alertas: alerts, historial: history };
  }));
+ // Baja lógica por evento de auditoría: sin modificar registros ni FKs históricos.
+ // El bloqueo de la ruta también serializa esta operación con plan, asignaciones y movimientos.
+ app.delete('/api/rutas/:id', auth, manager, wrap(req => tx(db, async q => {
+  const r = await ruta(q, req.user, req.params.id, true);
+  if ((await q.query("SELECT id FROM rutas_items WHERE ruta_id=$1 AND (activo=TRUE OR estado<>'desasignada') LIMIT 1", [r.id])).rows.length)
+   fail('La ruta tiene envíos asignados o entregados. Desasigna primero los pendientes; las rutas ejecutadas se conservan.', 409);
+  if ((await q.query("SELECT id FROM rutas_historial WHERE ruta_id=$1 AND accion=ANY($2::text[]) LIMIT 1", [r.id,MOVIMIENTO])).rows.length)
+   fail('La ruta tiene historial de movimientos y no se puede borrar.', 409);
+  if ((await q.query('SELECT a.id FROM rutas_alertas a JOIN rutas_items i ON i.id=a.item_id WHERE i.ruta_id=$1 AND a.resuelta_en IS NULL LIMIT 1', [r.id])).rows.length)
+   fail('Resuelve las alertas de la ruta antes de borrarla.', 409);
+  const reason=texto(req.body?.motivo||'Borrado desde el panel',1000,'Motivo');
+  await audit(q,req.user.id,r.id,null,'ruta_eliminada',reason);
+  return {ok:true};
+ })));
  app.post('/api/rutas/:id/asignaciones', auth, manager, wrap(req => tx(db, async q => {
   const r = await ruta(q, req.user, req.params.id, true);
   const raw = req.body.etiquetaIds; if (!Array.isArray(raw) || !raw.length || raw.length > 200) fail('Selecciona entre 1 y 200 shipping marks');
