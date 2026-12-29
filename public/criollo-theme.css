@@ -491,3 +491,46 @@ h1, h2, h3 { color: var(--ink); }
   .sidebar-collapsed .brand-logo { content: normal; max-width: 160px; margin: 0; }
   .brand-side .brand-logo { max-width: 160px; }
 }
+
+/* Shipping marks: barra de trabajo compacta. Identidad, tipografía y tarjetas originales. */
+.cx-sm-page { min-width: 0; }
+.cx-sm-page .cx-head { gap: 16px; margin-bottom: 20px; align-items: flex-end; }
+.cx-sm-page .cx-head > div:first-child { flex: 1 1 310px; }
+.cx-sm-page .cx-head h1 { font-size: clamp(42px, 5.2vw, 82px); line-height: .96; overflow-wrap: anywhere; }
+.cx-sm-page .cx-actions { max-width: 100%; }
+.cx-sm-page .cx-actions .cx-btn { max-width: 100%; white-space: normal; text-align: center; }
+.cx-sm-toolbar { background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); padding: 0 16px; margin-bottom: 24px; min-width: 0; }
+.cx-sm-toolbar .cx-sm-status { gap: 4px 16px; align-items: stretch; border-bottom: 1px solid var(--line); }
+.cx-sm-toolbar .cx-filter { min-height: 44px; height: auto; padding: 10px 8px; border: 0; border-radius: 0; border-bottom: 3px solid transparent; background: transparent; color: var(--ink); }
+.cx-sm-toolbar .cx-filter.is-on { background: transparent; color: var(--ink); border-bottom-color: var(--amber); font-weight: 700; }
+.cx-sm-toolbar .cx-filter:hover { background: var(--sand-2); }
+.cx-sm-toolbar .cx-filter span { opacity: 1; background: var(--sand-2); color: var(--muted); border-radius: 999px; padding: 2px 7px; }
+.cx-sm-toolbar .cx-sm-controls { display: flex; flex-wrap: wrap; gap: 12px; padding: 14px 0; min-width: 0; }
+.cx-sm-toolbar .cx-find { flex: 1 1 230px; min-width: 0; max-width: 100%; padding-right: 14px; }
+.cx-sm-toolbar .cx-find input { width: 100%; }
+.cx-sm-advisor { display: flex; align-items: center; gap: 8px; flex: 1 1 225px; min-width: 0; max-width: 100%; font-size: 13px; }
+.cx-sm-advisor select { flex: 1; width: 0; min-width: 0; text-overflow: ellipsis; }
+.cx-sm-group { display: inline-flex; gap: 7px; align-items: center; font-size: 13px; color: var(--ink); white-space: normal; }
+.cx-sm-group input { width: 16px; height: 16px; min-height: 0; flex: 0 0 16px; accent-color: var(--ink); margin: 0; }
+.cx-sm-toolbar .sort-toggle { flex: 0 1 auto; max-width: 100%; }
+.cx-sm-toolbar .sort-toggle-btn { white-space: nowrap; padding: 0 10px; }
+.cx-sm-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); min-width: 0; }
+.cx-sm-summary-caption { flex: 0 1 215px; min-width: 0; }
+.cx-sm-summary-caption h2 { font: 700 14px/1.3 var(--body); margin: 0 0 3px; }
+.cx-sm-summary-caption p { font-size: 11px; color: var(--muted); margin: 0; }
+.cx-sm-advisors { flex: 1 1 340px; min-width: 0; max-height: 108px; overflow-y: auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 3px; }
+.cx-sm-advisor-chip { display: inline-flex; gap: 8px; align-items: center; min-height: 36px; border: 1px solid var(--line); border-radius: 999px; padding: 5px 10px 5px 12px; color: var(--ink); background: var(--paper); font: 600 13px/1.30 var(--body); max-width: 100%; text-align: left; cursor: pointer; }
+.cx-sm-advisor-name { min-width: 0; overflow-wrap: anywhere; }
+.cx-sm-count { flex: 0 0 auto; border-radius: 999px; padding: 2px 7px; background: var(--sand-2); color: var(--ink); font-variant-numeric: tabular-nums; }
+.cx-sm-advisor-chip:hover, .cx-sm-advisor-chip[aria-pressed="true"] { border-color: var(--ink); background: var(--sand-2); }
+.cx-sm-advisor-chip[aria-pressed="true"] .cx-sm-count { background: var(--ink); color: var(--paper); }
+@media (max-width: 720px) {
+  .cx-sm-page .cx-head h1 { font-size: clamp(40px, 9vw, 54px); }
+  .cx-sm-page .cx-head > div:first-child { flex-basis: 100%; }
+  .cx-sm-page .cx-actions { margin-left: 0; }
+  .cx-sm-toolbar { padding: 0 12px; }
+  .cx-sm-toolbar .cx-sm-status { gap: 2px 8px; }
+  .cx-sm-toolbar .cx-sm-controls { gap: 10px; }
+  .cx-sm-toolbar .cx-find, .cx-sm-advisor { flex-basis: 100%; }
+  .cx-sm-advisors { flex-basis: 100%; }
+}
